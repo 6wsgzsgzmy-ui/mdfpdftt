@@ -30,7 +30,7 @@ export class Editor {
     const o = await withPassword(this.info.name, async (password) => { const bytes = await store.bytes(this.id); return call('open', { bytes, password: password || this.password }, [bytes.buffer]); });
     if (!o) { this.home(); return; }
     if (this.dead) return;
-    this.password = o.password || this.password; this.locked = o.r.locked; this.pages = o.r.pages;
+    this.password = o.password || this.password; this.locked = o.r.locked; this.plain = o.r.unlocked; this.pages = o.r.pages;
     this.viewer = new Viewer(this.table, { onTap: (p, e) => this.tap(p, e), onSettle: (keys) => this.settled(keys), onPage: (k, n) => this.counter(k, n), onView: () => { if (this.typer) this.preview(); } });
     this.viewer.setPages(this.pages); this.counter(0, this.pages.length); this.tools();
     if (this.locked) this.lockBanner();
@@ -102,7 +102,7 @@ export class Editor {
       if (r.locked) throw Object.assign(new Error(), { code: 'protege' }); return r;
     }).catch((e) => { toast(explain(e)); return null; });
     if (!o) { const bytes = await store.bytes(this.id); await call('open', { bytes, password: this.password }, [bytes.buffer]).catch(() => {}); return; }
-    this.locked = false; this.password = o.password; this.models.clear(); this.say(null); this.sync(o.r); toast('Document déverrouillé : vous pouvez le modifier.');
+    this.locked = false; this.plain = o.r.unlocked; this.password = o.password; this.models.clear(); this.say(null); this.sync(o.r); toast('Document déverrouillé : vous pouvez le modifier.');
   }
 
   // --- modèle des pages
@@ -294,7 +294,7 @@ export class Editor {
     const s = this.sel; if (!s || this.typer) return;
     if (s.kind === 'annot') { // texte posé avec « Annoter » : il devient un texte de la page
       const a = s.item, b = box(s.quad);
-      this.startTyper({ key: s.key, unit: null, annot: a, at: { x: b[0] + 2, y: b[1] + 2 }, view: 'text', orig: { text: a.text, size: a.size, color: a.color, face: a.key, bold: a.bold, italic: false, align: a.align } }); return;
+      this.startTyper({ key: s.key, unit: null, annot: a, at: { x: b[0] + 2, x2: b[2] - 2, y: b[1] + 2 }, view: 'text', orig: { text: a.text, size: a.size, color: a.color, face: a.key, bold: a.bold, italic: false, align: a.align } }); return;
     }
     if (s.kind !== 'text') return;
     const u = s.item, wide = s.scope === 'block';
@@ -355,7 +355,7 @@ export class Editor {
     const tog = (k, label, txt, cls) => h('button', { type: 'button', class: 'sq ' + cls, 'aria-pressed': String(!!c[k]), 'aria-label': label, on: { click: () => set(k, !c[k]) } }, txt);
     const step = (d) => set('size', Math.max(3, Math.min(200, Math.round((c.size + d * (c.size >= 30 ? 2 : c.size >= 14 ? 1 : 0.5)) * 2) / 2)));
     const al = [['left', 'À gauche'], ['center', 'Centré'], ['right', 'À droite']];
-    if (t.unit && t.unit.lines.length > 1) al.push(['justify', 'Justifié']);
+    if (t.unit && (t.unit.lines.length > 1 || c.align === 'justify')) al.push(['justify', 'Justifié']);
     const custom = h('input', { type: 'color', value: /^#[0-9a-f]{6}$/i.test(c.color) ? c.color : '#000000', 'aria-label': 'Autre couleur', on: { input: (e) => { c.color = e.target.value; this.preview(); }, change: (e) => set('color', e.target.value) } });
     const fam = c.face ? FAMILIES.find((f) => f.key === c.face) : null;
     const keep = t.row.scrollLeft;
@@ -382,7 +382,7 @@ export class Editor {
   buildOp() {
     const t = this.typer, { cur: c, orig: o, unit: u } = t;
     if (t.field) return c.text !== o.text ? { type: 'field', annot: t.field.id, text: c.text } : null;
-    if (t.annot) { if (JSON.stringify(c) === JSON.stringify(o)) return null; if (!c.text.trim()) return { type: 'removeAnnot', annot: t.annot.id }; return { type: 'freeText', annot: t.annot.id, x: t.at.x, y: t.at.y, text: c.text.replace(/\s+$/, ''), size: c.size, color: c.color, face: c.face, bold: c.bold, italic: c.italic, align: c.align }; }
+    if (t.annot) { if (JSON.stringify(c) === JSON.stringify(o)) return null; if (!c.text.trim()) return { type: 'removeAnnot', annot: t.annot.id }; return { type: 'freeText', annot: t.annot.id, x: t.at.x, x2: t.at.x2, y: t.at.y, text: c.text.replace(/\s+$/, ''), size: c.size, color: c.color, face: c.face, bold: c.bold, italic: c.italic, align: c.align }; }
     if (!u) return c.text.trim() ? { type: 'addText', x: t.at.x, y: t.at.y, text: c.text.replace(/\s+$/, ''), size: c.size, color: c.color, face: c.face, bold: c.bold, italic: c.italic, align: c.align === 'justify' ? 'left' : c.align } : null;
     const op = { type: 'text', unit: u.id, scope: t.scopeV, line: t.line }; let ch = false;
     if (t.view === 'text' && c.text !== o.text) { op.text = c.text; ch = true; }
@@ -509,7 +509,7 @@ export class Editor {
   async share() {
     if (this.typer) this.endTyper(true);
     await this.queue; this.select(null);
-    await shareSheet(this.info.name, async () => { await this.flush(); return new Uint8Array(await store.bytes(this.id)); }, (n) => this.setName(n));
+    await shareSheet(this.info.name, async () => { await this.flush(); return new Uint8Array(await store.bytes(this.id)); }, (n) => this.setName(n), () => (this.info.plain ? 'L\u2019original était protégé par un mot de passe. Ce PDF modifié ne l\u2019est plus.' : ''));
   }
 
   // --- enregistrement automatique
@@ -522,7 +522,7 @@ export class Editor {
       try {
         const bytes = await call('save'); const p = this.pages[0];
         const th = p ? await call('render', { key: p.id, scale: 240 / p.w }).catch(() => null) : null;
-        Object.assign(this.info, { size: bytes.length, pages: this.pages.length, modified: Date.now(), thumb: th ? thumbUrl(th) : this.info.thumb });
+        Object.assign(this.info, { plain: this.info.plain || this.plain, size: bytes.length, pages: this.pages.length, modified: Date.now(), thumb: th ? thumbUrl(th) : this.info.thumb });
         await store.save(this.info, bytes); this.password = '';
       } catch (e) { console.error(e); this.dirty = true; toast(e && e.name === 'QuotaExceededError' ? 'Plus de place sur l\u2019appareil : exportez ce PDF, puis supprimez des documents.' : 'Enregistrement impossible pour le moment. Exportez le PDF pour ne rien perdre.', { ms: 8000 }); }
     });

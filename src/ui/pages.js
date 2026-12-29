@@ -53,7 +53,7 @@ export function pagesSheet(ed) {
       const last = list.map((p, i) => (chosen.has(p.id) ? i : -1)).filter((i) => i >= 0).pop(); if (last !== undefined) at = last + 1;
       for (const f of files) {
         const bytes = new Uint8Array(await f.arrayBuffer()), n0 = list.length;
-        try { const o = await withPassword(f.name, (password) => call('insert', { bytes, password, at, title: f.name })); if (!o) continue; take(o.r); at += list.length - n0; } catch (e) { toast(explain(e)); }
+        try { const o = await withPassword(f.name, (password) => call('insert', { bytes, password, at, title: f.name })); if (!o) continue; if (o.password) ed.plain = true; take(o.r); at += list.length - n0; } catch (e) { toast(explain(e)); }
       }
       if (at > 0 && files.length) toast(`Document de ${plural(list.length, 'page')}.`);
     };

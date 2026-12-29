@@ -86,7 +86,7 @@ export class Session {
       id: u.id, kind: 'text', quad: u.quad, text: u.text, size: u.style.em, color: hexOf(u.style.fill.rgb), align: u.align,
       font: u.style.font.label, key: matchFamily(u.style.font), bold: u.style.bold, italic: u.style.italic,
       lines: u.lines.map((l) => ({ text: l.text, quad: E.lineQuad(l, g) })), block: u.block.lines.length, blockQuad: u.block.lines.length > u.lines.length ? unitQuad(u.block.lines, g) : null, scan: u.invisible, rtl: u.rtl, unknown: u.unknown,
-    })).filter((u) => u.quad.some(([x, y]) => x > -20 && y > -20 && x < g.w + 20 && y < g.h + 20));
+    })).filter((u) => { const b = E.bbox(u.quad); return b[2] > -20 && b[3] > -20 && b[0] < g.w + 20 && b[1] < g.h + 20; });
     const images = m.it.images.filter((im) => !im.hidden && im.quad).map((im) => {
       const q = im.quad.map(V), b = E.bbox(q);
       let vis = b;

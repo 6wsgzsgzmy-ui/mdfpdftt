@@ -40,25 +40,26 @@ export async function importFile(file) {
   return { id: doc.id, password: p.password };
 }
 
-export async function addDoc(name, bytes, pages) {
+export async function addDoc(name, bytes, pages, plain = false) {
   const now = Date.now(), p = await call('peek', { bytes });
-  const doc = { id: store.newId(), name: cleanName(name), size: bytes.length, pages: pages || p.pages, created: now, modified: now, thumb: thumbUrl(p.thumb) };
+  const doc = { id: store.newId(), name: cleanName(name), size: bytes.length, pages: pages || p.pages, created: now, modified: now, thumb: thumbUrl(p.thumb), plain };
   await store.save(doc, bytes); store.persist(); return doc.id;
 }
 
 export const pickPdf = async (multiple) => { const f = await pickFiles('application/pdf,.pdf', multiple); const ok = f.filter((x) => /\.pdf$/i.test(x.name) || x.type === 'application/pdf'); if (f.length && !ok.length) toast('Choisissez un fichier PDF.'); return ok; };
 
 /** Partage ou enregistrement du PDF : la feuille de partage d'iOS propose « Enregistrer dans Fichiers ». */
-export function shareSheet(name, getBytes, onName) {
+export function shareSheet(name, getBytes, onName, note) {
   return sheet('Enregistrer le PDF', (close) => {
     const inp = h('input', { type: 'text', value: name, 'aria-label': 'Nom du fichier', enterkeyhint: 'done', autocomplete: 'off', spellcheck: 'false' });
-    const size = h('p', { class: 'muted' }, 'Préparation…');
+    const size = h('p', { class: 'muted' }, 'Préparation…'), more = h('p', { class: 'muted', hidden: true });
     const go = h('button', { type: 'button', class: 'big primary', disabled: true }, icon('share'), h('span', {}, 'Partager ou enregistrer'));
     const dl = h('button', { type: 'button', class: 'big', disabled: true }, icon('folder'), h('span', {}, 'Télécharger'));
     let bytes = null;
     const file = () => new File([bytes], cleanName(inp.value) + '.pdf', { type: 'application/pdf' });
     getBytes().then((b) => {
       bytes = b; size.textContent = fmtSize(b.length); dl.disabled = false;
+      const t = note && note(); if (t) { more.textContent = t; more.hidden = false; }
       const can = navigator.canShare && navigator.canShare({ files: [file()] });
       if (can) go.disabled = false; else { go.hidden = true; dl.classList.add('primary'); }
     }).catch((e) => { size.textContent = explain(e); });
@@ -71,7 +72,7 @@ export function shareSheet(name, getBytes, onName) {
       const u = URL.createObjectURL(file()), a = h('a', { href: u, download: cleanName(inp.value) + '.pdf' }); document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(u), 60000); close(true);
     });
     inp.addEventListener('keydown', (e) => { if (e.key === 'Enter') inp.blur(); });
-    return [h('label', { class: 'field' }, h('span', {}, 'Nom du fichier'), inp), size, go, dl];
+    return [h('label', { class: 'field' }, h('span', {}, 'Nom du fichier'), inp), size, more, go, dl];
   });
 }
 

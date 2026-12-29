@@ -1,10 +1,51 @@
 // Regroupe les glyphes d'une page en lignes puis en paragraphes, comme les perçoit le lecteur.
 // Un PDF ne contient ni mots ni paragraphes : seulement des glyphes posés à des coordonnées.
+import { Dict } from './lexer.js';
 import { apply } from './obj.js';
 
 const med = (a) => { if (!a.length) return 0; const s = a.slice().sort((x, y) => x - y); return s[s.length >> 1]; };
-const BULLET = /^(?:[\u2022\u2023\u25aa\u25ab\u25a0\u25a1\u25cf\u25cb\u25e6\u2043\u2219\u00b7\uf0b7\u2013\u2014*-]\s|\(?[0-9]{1,3}[.)]\s|\(?[a-zA-Z][.)]\s)/;
+const BULLET = /^(?:[\u2022\u2023\u25aa\u25ab\u25a0\u25a1\u25cf\u25cb\u25e6\u2043\u2219\u00b7\uf0b7\u2013\u2014*-]\s|\(?[0-9]{1,3}[.)]\s|\[[0-9]{1,3}\]\s|\(?[a-zA-Z][.)]\s)/;
+const LONE = /^(?:[\u2022\u2023\u25aa\u25ab\u25a0\u25a1\u25cf\u25cb\u25e6\u2043\u2219\u00b7\uf0b7\u2013\u2014*\u2713\u2714\u27a2\u27a4\u25ba\u25b6\u25c6\u2756o\u00a7\u00d8-]|\(?\d{1,3}[.)]|\(?[a-zA-Z][.)]|\[\d{1,3}\])$/; // puce ou numéro, seul
+const RUNNING = /^(?:\p{Ll}[\p{Ll}'\u2019]|[ày] )/u; // suite de phrase
 const RTL = /[\u0590-\u08ff\ufb1d-\ufdff\ufe70-\ufefc]/;
+
+/**
+ * Marque laissée par l'app autour des lignes qu'elle écrit, pour retrouver ensuite le même bloc sans deviner.
+ * U : bloc, P : paragraphe du bloc, E : fin de ligne (1 mot coupé, 2 trait d'union), B : textes déplacés ensemble,
+ * A : alignement, W : largeur disponible (depuis le début de la ligne, ou totale si le texte est centré ou à droite).
+ */
+export const ALIGN = ['', 'left', 'center', 'right', 'justify'];
+export function showTag(sh) {
+  if (sh.tag === undefined) {
+    sh.tag = null;
+    const ms = sh.marks || [];
+    for (let i = ms.length - 1; i >= 0; i--) {
+      const p = ms[i].prop;
+      if (ms[i].tag !== 'MDFtexte' || !(p instanceof Dict)) continue;
+      const v = (k) => (typeof p.get(k) === 'number' ? p.get(k) : 0);
+      if (v('U')) sh.tag = { U: v('U'), P: v('P'), E: v('E'), B: v('B'), A: v('A'), W: v('W') };
+      break;
+    }
+  }
+  return sh.tag;
+}
+
+/* Trait en fin de ligne : mot coupé (« exem-/ple ») ou vrai trait d'union (« peut-/être ») ? */
+const NUMBER = /^(?:une?|deux|trois|quatre|cinq|six|sept|huit|neuf|dix|onze|douze|treize|quatorze|quinze|seize|vingts?|trente|quarante|cinquante|soixante|cents?|mille)$/;
+const LEADING = /^(?:peut|là|après|avant|arrière|demi|semi|non|grande?s?|petite?s?|beaux?|belles?|nouveaux?|haute?s?|week|rendez|sainte?s?|vice|sous|tout|porte|garde|libre|savoir|compte|chef|franc|well|self|real|long|short|high|low|full|half|open|cross|third|first|second|large|small)$/;
+const TRAILING = /^(?:\p{L}|ils?|on|elles?|je|nous|vous|ci|là|en|moi|toi|mêmes?|être|dessous|dessus|delà|une?s)$/u;
+const ENDING = /^(?:i[zs](?:e[ds]?|ing|ation)|ish\p{L}*|ings?|e[rd]s?|er(?:ed|ing)|est|ages?|ary|ly|ness|ments?|ity|ist\p{L}*|ism|en|ful|less|lights?|ways?|lands?|words?|over|roads?|coup|feuilles?|manteaux?|cri\p{L}*|trac\p{L}*|trai[rt]e?|eurs?|esse|ante?|chalan\p{L}*|obstant)$/u;
+function realHyphen(a, b, words) {
+  const l = /(\S*)[-\u2010]$/.exec(a)[1].toLowerCase().replace(/^[^\p{L}\p{N}]+/u, ''), next = /^\S*/.exec(b)[0].toLowerCase();
+  if (/[\d/@_:.]/.test(l) || /[\d/@_]|\.\p{L}/u.test(next)) return true; // adresse, référence
+  const r = (/^[\p{L}\u2019']+/u.exec(next) || [''])[0], last = l.split(/[-\u2010\u2019']/).pop();
+  if (words.has(l + r)) return false;
+  if (words.has(l + '-' + r)) return true;
+  if (/[-\u2010]/.test(l) && last.length < 4) return true; // c'est-à-/dire, arc-en-/ciel
+  if (NUMBER.test(last) && NUMBER.test(r)) return true;
+  return TRAILING.test(r) || /[a-z]{3}ed$/.test(last) || /^(?:based|like|specific|level|mode|driven|oriented|aware|specialized|starting|friendly)$/.test(r) || (LEADING.test(last) && !ENDING.test(r));
+}
+const wordsOf = (all) => new Set(all.flatMap((l) => l.text.toLowerCase().split(/[^\p{L}\p{N}'\u2019\u2010-]+/u).filter((w) => w.length > 3 && !/[-\u2010]$/.test(w))));
 
 function makeRuns(shows) {
   const runs = [];
@@ -16,7 +57,7 @@ function makeRuns(shows) {
     const em = Math.abs(c * n[0] + d * n[1]) * sh.size * sh.font.emScale;
     if (!(em > 0.4) || em > 5000) continue;
     const ang = Math.round((Math.atan2(u[1], u[0]) * 180) / Math.PI);
-    const key = ((ang + 360) % 360) + (sg < 0 ? 'm' : '');
+    const key = ((ang + 360) % 360) + (sg < 0 ? 'm' : ''), tag = showTag(sh), U = tag ? tag.U : 0, B = tag ? tag.B : 0;
     let cur = null;
     for (const g of sh.glyphs) {
       g.s = g.x * u[0] + g.y * u[1];
@@ -24,7 +65,7 @@ function makeRuns(shows) {
       g.em = em;
       const gap = cur ? g.s - cur.s1 : 0;
       if (!cur || gap > 1.5 * em || gap < -0.8 * em) {
-        cur = { show: sh, glyphs: [], s0: g.s, s1: g.s, t: g.t, em, u, n, key };
+        cur = { show: sh, U, B, glyphs: [], s0: g.s, s1: g.s, t: g.t, em, u, n, key };
         runs.push(cur);
       }
       cur.glyphs.push(g);
@@ -58,13 +99,14 @@ function linesOfRow(row, walls) {
       const L = lines[i];
       for (let k = L.runs.length - 1; k >= 0 && k > L.runs.length - 6; k--) {
         const q = L.runs[k];
-        if (q.text === r.text && Math.abs(q.s0 - r.s0) < 0.12 * r.em && Math.abs(q.t - r.t) < 0.12 * r.em && Math.abs(q.em - r.em) < 0.05 * r.em) { dup = q; break; }
+        if (q.U === r.U && q.text === r.text && Math.abs(q.s0 - r.s0) < 0.12 * r.em && Math.abs(q.t - r.t) < 0.12 * r.em && Math.abs(q.em - r.em) < 0.05 * r.em) { dup = q; break; }
       }
     }
     if (dup) { (dup.shadows || (dup.shadows = [])).push(r); continue; }
     let best = null;
     for (const L of lines) {
       const last = L.runs[L.runs.length - 1];
+      if (last.U !== r.U) continue;
       const em = Math.max(last.em, r.em), gap = r.s0 - L.s1;
       if (gap < -0.35 * em) continue;
       let thr = 1.0 * em;
@@ -77,10 +119,10 @@ function linesOfRow(row, walls) {
         if (m1 !== null && m2 !== null && m1 !== m2) thr = 0.3 * em;
         if (walls.some((w) => w.s > L.v1 - 0.5 && w.s < r.s0 + 0.5 && w.t0 < r.t + 0.5 * r.em && w.t1 > r.t)) thr = -1;
       }
-      if (gap > thr) continue;
+      if (gap > thr && !r.U) continue; // une ligne écrite par l'app reste entière
       if (!best || L.s1 > best.s1) best = L;
     }
-    if (best) { best.runs.push(r); best.s1 = Math.max(best.s1, r.s1); if (!r.blank) best.v1 = Math.max(best.v1, r.v1); } else lines.push({ runs: [r], s0: r.s0, s1: r.s1, v1: r.v1, t: r.t, u: r.u, n: r.n, key: r.key });
+    if (best) { best.runs.push(r); best.s1 = Math.max(best.s1, r.s1); if (!r.blank) best.v1 = Math.max(best.v1, r.v1); } else lines.push({ runs: [r], U: r.U, B: r.B, s0: r.s0, s1: r.s1, v1: r.v1, t: r.t, u: r.u, n: r.n, key: r.key });
   }
   return lines;
 }
@@ -140,6 +182,7 @@ function finishLine(L) {
   L.text = L.chars.map((c) => c.ch).join('');
   if (!L.chars.length) return false;
   const f = L.chars[0].g, l = L.chars[L.chars.length - 1].g;
+  L.tag = showTag(f.show);
   L.s0 = f.s; L.s1 = Math.max(l.s + l.adv - (l.show.Tc || 0) * Math.hypot(l.show.lin[0], l.show.lin[1]), f.s + 0.2);
   L.shadows = [];
   for (const r of L.runs) for (const q of r.shadows || []) L.shadows.push(q);
@@ -147,7 +190,7 @@ function finishLine(L) {
 }
 
 /** Abscisse du texte après une puce ou un numéro de liste, sinon null. */
-function markerEnd(L) {
+export function markerEnd(L) {
   if (L.mk === undefined) {
     const m = BULLET.exec(L.text);
     const c = m ? L.chars[Array.from(m[0]).length] : null;
@@ -161,8 +204,6 @@ function firstWordWidth(L) {
   for (const c of L.chars) { if (c.ch === ' ') break; end = c.g; }
   return end ? end.s + end.adv - L.s0 : 0;
 }
-
-const addedTag = (l) => (l.glyphs[0].show.marks || []).find((m) => m.tag === 'MDFtexte') || null;
 
 /** Construit lignes, blocs et unités modifiables. */
 export function buildLayout(it, geom) {
@@ -203,7 +244,7 @@ export function buildLayout(it, geom) {
         if (r.blank || r.glyphs.length > 12) continue;
         let host = null, bd = 1e9;
         for (const L of byT) {
-          if (L === S || L.gone || r.em > 0.84 * L.em) continue;
+          if (L === S || L.gone || L.U !== r.U || r.em > 0.84 * L.em) continue;
           const dt = r.t - L.t;
           if (dt > 0.75 * L.em || dt < -0.4 * L.em || Math.abs(dt) < 0.04 * L.em) continue;
           if (r.v1 < L.s0 - 0.3 * L.em || r.s0 > L.s1 + 0.3 * L.em) continue;
@@ -221,7 +262,7 @@ export function buildLayout(it, geom) {
     lines = lines.filter((l) => !l.gone);
     for (const L of lines) {
       if (!L.merged || L.gone) continue;
-      for (const M of lines) if (M !== L && !M.gone && M.row === L.row && M.s0 >= L.s1 - 0.7 * L.em && M.s1 > L.s1 && M.s0 - L.s1 < 0.6 * L.em && M.em < 1.6 * L.em) { L.runs.push(...M.runs); L.s1 = Math.max(L.s1, M.s1); L.v1 = Math.max(L.v1, M.v1); M.gone = true; }
+      for (const M of lines) if (M !== L && !M.gone && M.U === L.U && M.row === L.row && M.s0 >= L.s1 - 0.7 * L.em && M.s1 > L.s1 && M.s0 - L.s1 < 0.6 * L.em && M.em < 1.6 * L.em) { L.runs.push(...M.runs); L.s1 = Math.max(L.s1, M.s1); L.v1 = Math.max(L.v1, M.v1); M.gone = true; }
     }
     lines = lines.filter((l) => !l.gone && l.runs.some((r) => !r.blank));
     for (const l of lines) l.rules = rules;
@@ -239,9 +280,11 @@ export function buildLayout(it, geom) {
     for (let i = 0; i < ls.length; i++) {
       const B = ls[i];
       for (let j = i - 1; j >= 0; j--) {
-        const A = ls[j], d = A.t - B.t, em = Math.max(A.em, B.em);
-        if (d > 2.4 * em) { if (d > 80 + 2.4 * em) break; continue; }
+        const A = ls[j], d = A.t - B.t, em = Math.max(A.em, B.em), kin = A.U > 0 && A.U === B.U;
+        // Un texte déplacé (B) ne se mêle pas à ses voisins ; les lignes d'un même bloc écrit par l'app (U) restent ensemble
+        if (A.B !== B.B || d > (kin ? 6 : 2.4) * em) { if (d > 80 + 6 * em) break; continue; }
         if (d < 0.75 * Math.min(A.em, B.em)) continue;
+        if (kin) { pairs.push({ A, B, d, em, kin }); continue; }
         const r = A.em / B.em; if (r > 1.16 || r < 0.86) continue;
         const ov = Math.min(A.s1, B.s1) - Math.max(A.s0, B.s0);
         if (ov < 0.3 * Math.min(A.s1 - A.s0, B.s1 - B.s0)) continue;
@@ -255,9 +298,10 @@ export function buildLayout(it, geom) {
         pairs.push({ A, B, d, em, edge, hang });
       }
     }
-    pairs.sort((x, y) => x.d / x.em - y.d / y.em);
-    for (const { A, B, d, em, edge, hang } of pairs) {
+    pairs.sort((x, y) => !!y.kin - !!x.kin || x.d / x.em - y.d / y.em);
+    for (const { A, B, d, em, edge, hang, kin } of pairs) {
       if (A.next || B.prev) continue;
+      if (kin) { A.next = B; B.prev = A; continue; }
       if (A.prev && Math.abs(A.prev.t - A.t - d) > 0.22 * em) continue;
       if (B.next && Math.abs(B.t - B.next.t - d) > 0.22 * em) continue;
       if (!edge && !hang && A.prev) continue;
@@ -269,7 +313,11 @@ export function buildLayout(it, geom) {
   // Marges droites des colonnes justifiées, pour reconnaître aussi leurs paragraphes de deux lignes
   const spaceOf = (l) => med(l.chars.map((c, i) => (c.ch === ' ' && i && i + 1 < l.chars.length && l.chars[i + 1].g ? l.chars[i + 1].g.s - (c.g ? c.g.s : c.after.s + c.after.adv) : null)).filter((v) => v !== null));
   const isFull = (l, R, W) => l.s1 > R - 0.7 && l.s1 - l.s0 > Math.max(8 * l.em, 0.6 * W) && (l.text.match(/ /g) || []).length >= 2;
-  const units = [];
+  const units = []; let words = null;
+  // Début d'un élément de liste : puce dans le texte, posée à part ou dessinée
+  const isItem = (l) => l.item ??= BULLET.test(l.text)
+    || all.some((o) => o !== l && o.key === l.key && o.s1 <= l.s0 && o.s0 > l.s0 - 4 * l.em && Math.abs(o.t - l.t) < 0.2 * l.em && LONE.test(o.text))
+    || (it.dots || []).some(([x, y]) => { const s = x * l.u[0] + y * l.u[1], t = x * l.n[0] + y * l.n[1]; return s < l.s0 && s > l.s0 - 3.5 * l.em && t > l.t - 0.1 * l.em && t < l.t + 0.8 * l.em; });
   for (const b of blocks) {
     const L = b.lines, R = Math.max(...L.map((l) => l.s1)), left = Math.min(...L.map((l) => l.s0)), W = R - left;
     const same = (f) => { let best = 0; for (const l of L) best = Math.max(best, L.filter((x) => Math.abs(f(x) - f(l)) < 0.6).length); return best; };
@@ -293,31 +341,34 @@ export function buildLayout(it, geom) {
     for (let i = 0; i + 1 < L.length; i++) {
       const A = L[i], B = L[i + 1];
       const w = firstWordWidth(B), sp = (A.chars[A.chars.length - 1].g.show.font.spaceWidth || 0.26) * A.em * 0.9;
-      const hyph = /[a-zà-ÿ]-$/i.test(A.text) && /^[a-zà-ÿ]/.test(B.text);
+      const dash = /[\p{L}\p{N}][-\u2010]$/u.test(A.text) && /^[\p{L}\p{N}]/u.test(B.text), hyph = dash && /\p{L}.$/u.test(A.text) && /^\p{Ll}/u.test(B.text);
       let soft = false;
       const width = A.s1 - A.s0, airy = A.t - B.t > 1.8 * A.em;
       if (airy && A.text.length < 55) soft = false; // cellules de tableau, formulaires
       else if (hyph) soft = true;
       else if (!/ /.test(A.text) && !justified) soft = false; // adresse web, mot isolé
-      else if (BULLET.test(B.text)) soft = false;
+      else if (isItem(B)) soft = false;
+      else if (A.text.length >= 35 && width > 0.6 * W && RUNNING.test(B.text) && !/[.!?:;\u2026]$/.test(A.text)) soft = true;
       else if (b.align !== 'center' && b.align !== 'right' && A.s1 + sp + w <= R + 0.01 * W) soft = false;
       else if (/^[a-zà-ÿœæ(«,;]/.test(B.text) && !/^[a-z][.)]\s/.test(B.text)) soft = true;
       else if (/[,;(«]$|[\wà-ÿ]['\u2019]$/.test(A.text)) soft = true;
       else if (justified && A.s1 > R - 0.7) soft = true;
       else if (b.align !== 'center' && b.align !== 'right' && A.s1 + sp + w <= Rcol) soft = false;
       else if (A.text.length >= 42 && width > 0.8 * W) soft = true;
-      // Texte ajouté avec l'app : chaque paragraphe a son propre bloc BT…ET, aucune devinette
-      const tag = addedTag(A), mine = tag && addedTag(B) === tag;
-      if (mine) soft = A.glyphs[0].show.bt === B.glyphs[0].show.bt;
-      A.soft = soft; A.hyph = hyph && soft && !mine;
+      // Lignes écrites par l'app : leur marque dit tout
+      A.one = !!A.tag && !!B.tag && A.tag.U === B.tag.U;
+      if (A.one) soft = A.tag.P === B.tag.P; else if (A.tag || B.tag) soft = false;
+      A.soft = soft; A.hyph = 0;
+      if (soft && dash) {
+        const z = A.chars[A.chars.length - 1];
+        A.hyph = A.one ? A.tag.E : hyph && z.g && z.n === 1 && !realHyphen(A.text, B.text, words || (words = wordsOf(all))) ? 1 : 2;
+      }
     }
     let cur = null;
-    for (const [i, l] of L.entries()) {
+    for (const l of L) {
       if (!cur) { cur = { lines: [], block: b }; units.push(cur); }
       cur.lines.push(l); l.unit = cur;
-      // Un texte ajouté avec l'app reste d'un seul tenant, retours à la ligne compris
-      const tag = addedTag(l);
-      if (!l.soft && !(tag && L[i + 1] && addedTag(L[i + 1]) === tag)) cur = null;
+      if (!l.soft && !l.one) cur = null;
     }
   }
   for (const u of units) describe(u, all, geom, units);
@@ -325,10 +376,14 @@ export function buildLayout(it, geom) {
   return { units, lines: all, blocks };
 }
 
-/** Texte d'une suite de lignes, avec des espaces aux retours automatiques et \n aux retours voulus. */
+/** Texte d'une suite de lignes : espaces aux retours automatiques, \n aux retours voulus, mots coupés recollés. */
 export function joinLines(lines) {
   let s = '';
-  lines.forEach((l, i) => { s += l.text; if (i + 1 < lines.length) s += l.soft ? (l.hyph ? '' : ' ') : '\n'; });
+  lines.forEach((l, i) => {
+    if (i + 1 === lines.length) s += l.text;
+    else if (!l.soft) s += l.text + '\n';
+    else s += l.hyph === 1 ? l.text.slice(0, -1) : l.hyph ? l.text : l.text + ' ';
+  });
   return s;
 }
 
@@ -344,7 +399,7 @@ function dominant(lines) {
 }
 
 function columnAlign(l, all, geom) {
-  let r = 0, c = 0, le = 0, onlyLeft = 0, anyRight = 0;
+  let r = 0, c = 0, le = 0, onlyLeft = 0, anyRight = 0; const lefts = [];
   const numeric = /\d/.test(l.text) && !/[a-zà-ÿ]{3}/i.test(l.text);
   const w = l.s1 - l.s0, cen = (l.s0 + l.s1) / 2;
   for (const o of all) {
@@ -353,10 +408,11 @@ function columnAlign(l, all, geom) {
     const dl = Math.abs(o.s0 - l.s0), dr = Math.abs(o.s1 - l.s1), dc = Math.abs((o.s0 + o.s1) / 2 - cen);
     if (dr < 0.8) anyRight++; else if (dl < 0.8) onlyLeft++;
     if (dl < 0.8) le++;
-    else if (dr < 0.8 && dl > 0.25 * l.em) r++;
+    else if (dr < 0.8 && dl > 0.25 * l.em) { r++; if (!lefts.some((s) => Math.abs(s - o.s0) < 0.8)) lefts.push(o.s0); }
     else if (dc < 0.8 && dl > 0.4 * l.em) c++;
   }
-  if (r >= 2 && r > le) return 'right';
+  // Une longue ligne au même bord droit que des lignes toutes alignées à gauche est justifiée, pas « à droite »
+  if (r >= 2 && r > le && !(l.text.split(' ').length > 5 && lefts.length < 0.6 * r)) return 'right';
   if (numeric && anyRight >= 1 && !onlyLeft) return 'right';
   if (c >= 2 && c > le) return 'center';
   if (l.key === '0' && geom.rot === 0) {
@@ -380,7 +436,7 @@ function describe(u, all, geom) {
   const sh = g.show;
   u.text = joinLines(L);
   u.style = { font: sh.font, em: g.em, fill: sh.fill, bold: sh.font.bold || L[0].shadows.length > 0, italic: sh.font.italic, Tr: sh.Tr, mixed };
-  u.align = L.length > 1 ? (u.block.align || 'left') : u.block.lines.length >= 3 && (u.block.align === 'right' || u.block.align === 'center') ? u.block.align : columnAlign(L[0], all, geom);
+  u.align = L[0].tag && L[0].tag.A ? ALIGN[L[0].tag.A] : L.length > 1 ? (u.block.align || 'left') : u.block.lines.length >= 3 && (u.block.align === 'right' || u.block.align === 'center') ? u.block.align : columnAlign(L[0], all, geom);
   u.quad = unitQuad(L, geom);
   u.rtl = RTL.test(u.text);
   u.unknown = (u.text.match(/\ufffd/g) || []).length;

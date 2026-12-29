@@ -50,7 +50,7 @@ export class Interpreter {
     this.ctx = ctx;
     this.fonts = fontCache || new Map();
     this.hidden = hidden || new Set();
-    this.shows = []; this.images = []; this.covers = []; this.thin = []; this.shapes = []; this.ctxs = [];
+    this.shows = []; this.images = []; this.covers = []; this.thin = []; this.shapes = []; this.dots = []; this.ctxs = [];
     this.budget = 3_000_000;
   }
 
@@ -118,6 +118,8 @@ export class Interpreter {
           const w = path[2] - path[0], h = path[3] - path[1];
           if (Math.min(w, h) < 4 && Math.max(w, h) > 3) this.thin.push({ ctx: c, start: pathStart, end, pts, bbox: path, painted, gs, level });
         }
+        const pw = path[2] - path[0], ph = path[3] - path[1];
+        if (!hide && pw > 0.8 && ph > 0.8 && pw < 12 && ph < 12 && pw < 1.6 * ph && ph < 1.6 * pw && this.dots.length < 3000) this.dots.push([(path[0] + path[2]) / 2, (path[1] + path[3]) / 2]); // puces dessinées
         if (!hide && this.shapes.length < 4000 && path[2] - path[0] > 4 && path[3] - path[1] > 4) this.shapes.push([[path[0], path[1]], [path[2], path[3]]]);
       }
       if (wantClip && path) gs = { ...gs, clip: inter(gs.clip, path), clipRect: gs.clipRect && pathRects === 1 && segs === 0 && Math.abs(gs.ctm[1]) + Math.abs(gs.ctm[2]) < 1e-6 };
@@ -168,7 +170,7 @@ export class Interpreter {
       if (level === top && (op === 'cm' || op === 'gs' || op === 'W' || op === 'W*')) c.dirty = true;
       switch (op) {
         case 'q': {
-          const l = { parent: level, saved: gs, open: start, bodyStart: end, close: null, closeStart: null, paints: 0, cs: [fillCS, strokeCS, fillOp, strokeOp] };
+          const l = { ctx: c, parent: level, own: false, saved: gs, open: start, bodyStart: end, close: null, closeStart: null, paints: 0, cs: [fillCS, strokeCS, fillOp, strokeOp] };
           level = l; break;
         }
         case 'Q':
@@ -253,6 +255,7 @@ export class Interpreter {
         case 'BMC': case 'BDC': {
           const tag = args[0] instanceof Name ? args[0].n : '';
           const mk = { tag, start, end, ctx: c, prop: args[1], level };
+          if (tag === 'MDFbloc' && !bt && level.parent && start - level.bodyStart < 3) level.own = true; // groupe écrit par l'app
           if (tag === 'OC' && args[1] instanceof Name) {
             const pr = raw(get(ctx, get(ctx, res, 'Properties') ? res : null, 'Properties'), args[1].n);
             if (pr && this.isHidden(pr)) { mk.hide = true; hide++; }

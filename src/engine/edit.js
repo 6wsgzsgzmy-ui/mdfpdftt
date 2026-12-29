@@ -3,7 +3,7 @@
 import { Dict, Name } from './lexer.js';
 import { FAMILY, faceId, similarFace } from './appfonts.js';
 import { bboxOf, pageGeometry } from './interpret.js';
-import { unitQuad } from './layout.js';
+import { ALIGN, markerEnd, showTag, unitQuad } from './layout.js';
 import { rgbOf } from './color.js';
 import {
   IDENT, N, PDFArray, PDFDict, PDFHexString, PDFName, PDFNumber, PDFRawStream, PDFRef, apply, concat, deref, fmt, fmtM, get, invert, latin1, mul, nameOf, numsOf, pdfName,
@@ -19,7 +19,7 @@ export class PageEdit {
   constructor(doc, page, it) {
     this.doc = doc; this.ctx = doc.ctx; this.page = page; this.it = it;
     this.patches = new Map(); this.resd = new Map(); this.tails = new Map(); this.done = new Set(); this.out = null;
-    this.dropped = new Map();
+    this.dropped = new Map(); this.gone = new Map(); this.lost = new Map(); this.holes = new Map();
   }
 
   patch(c, start, end, data) {
@@ -59,14 +59,36 @@ export class PageEdit {
     return this.name(c, 'Font', ref, 'MDFd');
   }
 
-  /** Retire des glyphes de leurs opérateurs, sans déplacer ceux qui restent. */
+  /** Retire des glyphes de leurs opérateurs, sans déplacer ceux qui restent (écrit une seule fois, à la fin). */
   removeGlyphs(set) {
-    const shows = new Map();
-    for (const g of set) { const s = g.show; if (!shows.has(s)) shows.set(s, new Set()); shows.get(s).add(g); }
-    for (const [sh, gs] of shows) {
-      this.patch(sh.ctx, sh.start, sh.end, rewriteShow(sh, gs));
-      for (const m of sh.marks || []) if (m.actual) this.stripActualText(m);
+    for (const g of set) {
+      const s = g.show; let l = this.gone.get(s);
+      if (!l) { this.gone.set(s, (l = new Set())); for (const m of s.marks || []) if (m.actual) this.stripActualText(m); }
+      l.add(g);
     }
+  }
+
+  /** Un dessin disparaît : décompte par groupe q…Q, pour retirer en entier ceux que l'app avait écrits. */
+  lose(x) { for (let l = x.level; l; l = l.parent) this.lost.set(l, (this.lost.get(l) || 0) + 1); }
+  settle() {
+    for (const [sh, gs] of this.gone) { this.patch(sh.ctx, sh.start, sh.end, rewriteShow(sh, gs)); if (gs.size === sh.glyphs.length) this.lose(sh); }
+    this.gone.clear();
+    for (const [l, n] of this.lost) if (l.own && l.close !== null && n === l.paints) { if (!this.holes.has(l.ctx)) this.holes.set(l.ctx, []); this.holes.get(l.ctx).push([l.open, l.close]); this.patch(l.ctx, l.close, l.close, ''); }
+  }
+
+  /** Marque des lignes laissées telles quelles, sans toucher à leurs opérateurs. Faux si l'un d'eux sert aussi à une autre ligne. */
+  markLines(list) {
+    const todo = [];
+    for (const [L, mark] of list) {
+      const own = new Set(L.glyphs); for (const r of L.shadows) for (const g of r.glyphs) own.add(g);
+      for (const sh of new Set(Array.from(own, (g) => g.show))) {
+        if (sh.glyphs.some((g) => !own.has(g) && g.g.uni !== ' ')) return false;
+        todo.push([sh, mark]);
+      }
+    }
+    todo.sort((a, b) => a[0].id - b[0].id);
+    for (const [sh, mark] of todo) { this.patch(sh.ctx, sh.start, sh.start, '\n' + mark); this.patch(sh.ctx, sh.end, sh.end, '\nEMC\n'); }
+    return true;
   }
 
   // Un /ActualText laisserait l'ancien texte dans le fichier (copie, recherche).
@@ -81,14 +103,16 @@ export class PageEdit {
 
   removeThin(t) {
     if (this.done.has(t)) return;
-    this.done.add(t); this.patch(t.ctx, t.start, t.end, '');
+    this.done.add(t); this.patch(t.ctx, t.start, t.end, ''); this.lose(t);
   }
 
   /** Meilleur endroit pour dessiner près de `anchor` sans être rogné par un détourage. */
   target(anchor, bbox, em = 10) {
     const m = 0.3 * em + 0.5;
     const fits = (g) => !g.clip || (bbox[0] >= g.clip[0] - m && bbox[1] >= g.clip[1] - m && bbox[2] <= g.clip[2] + m && bbox[3] <= g.clip[3] + m);
-    let c = anchor.ctx, bt = anchor.bt, level = anchor.level;
+    let c = anchor.ctx, bt = anchor.bt, level = anchor.level, own = null;
+    for (let l = level; l; l = l.parent) if (l.own) own = l; // à la suite du groupe de l'app, jamais dedans
+    if (own && own.close !== null && fits(own.saved) && invert(own.saved.ctm)) return { c, pos: own.close, gs: own.saved };
     if (bt && bt.etEnd != null && fits(bt.after) && invert(bt.after.ctm)) return { c, pos: bt.etEnd, gs: bt.after };
     if (!bt && anchor.end != null && fits(anchor.gs) && invert(anchor.gs.ctm)) return { c, pos: anchor.end, gs: anchor.gs };
     for (;;) {
@@ -115,7 +139,8 @@ export class PageEdit {
       if (c.dirty || c.underflow.length || c.unclosed) { pre = 'q\n'; post += '\nQ'; for (const [a, b] of c.underflow) this.patch(c, a, b, ''); }
       post += '\n' + tail;
     }
-    const ps = (this.patches.get(c) || []).slice().sort((a, b) => a.start - b.start || a.end - b.end || a.k - b.k);
+    const holes = this.holes.get(c) || [], ps = (this.patches.get(c) || []).filter((x) => !holes.some(([a, b]) => (x.end > x.start ? x.start >= a && x.end <= b : x.start > a && x.start < b)))
+      .concat(holes.map(([start, end]) => ({ start, end, data: '', k: 1e9 }))).sort((a, b) => a.start - b.start || a.end - b.end || a.k - b.k);
     const parts = [latin1(pre)];
     let p = 0;
     for (const x of ps) {
@@ -133,6 +158,7 @@ export class PageEdit {
 
   finish() {
     const { ctx } = this;
+    this.settle();
     const set = new Set([...this.patches.keys(), ...this.resd.keys(), ...this.tails.keys()]);
     for (const c of [...set]) for (let p = c.parent; p; p = p.parent) set.add(p);
     const page = this.out || this.page.clone();
@@ -210,13 +236,19 @@ function colorOps(col, st, c, stroke) {
   return `${(f.rgb || [0, 0, 0]).map((v) => fmt(v, 4)).join(' ')} ${stroke ? 'RG' : 'rg'}`;
 }
 
+/** Marque d'une ligne écrite par l'app (voir showTag). U nul : ligne sans identité, même à l'intérieur d'une autre marque. */
+const group = (ops) => `q\n/MDFbloc BMC\n${ops}EMC\nQ`; // tout ce que l'app écrit d'un coup
+const markOf = (t) => (t ? `/MDFtexte <</U ${t.U}${['P', 'E', 'B', 'A', 'W'].map((k) => (t[k] ? `/${k} ${fmt(t[k], 2)}` : '')).join('')}>> BDC\n` : '');
+/** Numéros encore libres sur la page. */
+function idsOf(it) { let n = 0; for (const sh of it.shows) { const t = showTag(sh); if (t) n = Math.max(n, t.U, t.B); } return () => ++n; }
+
 /** Opérateurs dessinant des segments de glyphes positionnés en coordonnées de page. */
 function emitSegments(edit, t, segs, u, n) {
   const inv = invert(t.gs.ctm);
-  let s = 'q\nBT\n0 Tc 0 Tw 0 Ts\n', last = null, lastCol = null, lastFont = null, para = segs[0].para;
+  let mark = segs[0].mark || '', last = null, lastCol = null, lastFont = null, s = mark + 'BT\n0 Tc 0 Tw 0 Ts\n';
   for (const sg of segs) {
-    const st = sg.st;
-    if (sg.para !== para) { para = sg.para; s += 'ET\nBT\n'; } // un bloc par paragraphe
+    const st = sg.st, mk = sg.mark || '';
+    if (mk !== mark) { s += 'ET\n' + (mark ? 'EMC\n' : '') + mk + 'BT\n'; mark = mk; }
     if (st !== last) {
       const f = `${pdfName(edit.fontName(t.c, st))} ${fmt(st.size)} Tf ${fmt(st.Tz * 100, 3)} Tz ${st.Tr === 3 || st.Tr === 7 || st.Tr > 3 ? 0 : st.Tr} Tr`;
       if (f !== lastFont) { s += f + '\n'; lastFont = f; }
@@ -242,12 +274,13 @@ function emitSegments(edit, t, segs, u, n) {
     }
     s += (run.length ? '<' + hex(run) + '>' : '') + '] TJ\n';
   }
-  return s + 'ET\nQ';
+  return s + 'ET\n' + (mark ? 'EMC\n' : '');
 }
 
 /* ------------------------------------------------------------------ */
 /* Correspondance ancien texte / nouveau texte                         */
 /* ------------------------------------------------------------------ */
+const SHY = '\u00ad';
 const norm = (c) => (c === '\u00a0' || c === '\u202f' ? ' ' : c);
 export function alignText(a, b) {
   const map = new Int32Array(b.length).fill(-1);
@@ -264,6 +297,23 @@ export function alignText(a, b) {
     }
   }
   return { map, prefix: p, suffix: b.length - eb };
+}
+
+/** Texte saisi -> texte à écrire : les coupures de mots, absentes de la saisie, reviennent là où le mot n'a pas changé. */
+function matchText(old, typed) {
+  const at = []; old.forEach((e, i) => { if (e.ch !== SHY) at.push(i); });
+  const r = alignText(at.map((i) => old[i].ch), typed);
+  if (at.length === old.length) return { txt: typed, ...r };
+  const txt = [], map = [];
+  typed.forEach((ch, j) => {
+    const i = r.map[j] < 0 ? -1 : at[r.map[j]];
+    if (i > 1 && old[i - 1].ch === SHY && map[map.length - 1] === i - 2) { txt.push(SHY); map.push(i - 1); }
+    txt.push(ch); map.push(i);
+  });
+  let prefix = 0, suffix = 0;
+  while (prefix < map.length && map[prefix] === prefix) prefix++;
+  while (suffix < map.length - prefix && map[map.length - 1 - suffix] === old.length - 1 - suffix) suffix++;
+  return { txt, map, prefix, suffix };
 }
 
 /* ------------------------------------------------------------------ */
@@ -286,6 +336,29 @@ function decorations(it, L) {
   return (L.deco = out);
 }
 
+/** Largeur notée dans la marque d'une ligne : [gauche, droite] le long de la ligne. */
+function tagBox(L) {
+  const { A, W } = L.tag || {}, m = (L.s0 + L.s1) / 2;
+  return !W ? null : A === 2 ? [m - W / 2, m + W / 2] : A === 3 ? [L.s1 - W, L.s1] : [L.s0, L.s0 + W];
+}
+
+/** Place où aligner une ligne seule : sa cellule de tableau, sinon la largeur du texte autour d'elle, sinon la page. */
+function roomOf({ it, lines: all, geom }, L) {
+  const { u, n } = L, lo = L.t - 0.2 * L.em, hi = L.t + 0.7 * L.em, mine = all.filter((o) => o.key === L.key);
+  let a = -Infinity, b = Infinity, wa = null, wb = null;
+  for (const o of mine) if (o !== L && o.t - 0.2 * o.em < hi && o.t + 0.7 * o.em > lo) { if (o.s1 <= L.s0 + 1) a = Math.max(a, o.s1); else if (o.s0 >= L.s1 - 1) b = Math.min(b, o.s0); }
+  for (const th of it.thin) {
+    const ss = th.pts.map((p) => p[0] * u[0] + p[1] * u[1]), ts = th.pts.map((p) => p[0] * n[0] + p[1] * n[1]), s = (Math.min(...ss) + Math.max(...ss)) / 2;
+    if (Math.max(...ss) - Math.min(...ss) > 4 || Math.min(...ts) > lo || Math.max(...ts) < hi) continue;
+    if (s <= L.s0 + 1 && s >= a) a = wa = s; else if (s >= L.s1 - 1 && s <= b) b = wb = s;
+  }
+  const col = mine.filter((o) => o.s0 > a - 0.5 && o.s1 < b + 0.5), l = Math.min(...col.map((o) => o.s0)), r = Math.max(...col.map((o) => o.s1));
+  if (wa !== null && wa === a && wb !== null && wb === b) { const pad = Math.max(2, Math.min(12, l - a, b - r)); return [a + pad, b - pad]; }
+  if (r - l > L.s1 - L.s0 + 1 || a > -Infinity || b < Infinity) return [l, r];
+  const e = [[geom.box[0], geom.box[1]], [geom.box[2], geom.box[1]], [geom.box[2], geom.box[3]], [geom.box[0], geom.box[3]]].map(([x, y]) => x * u[0] + y * u[1]), m = Math.min(56, Math.max(14, L.s0 - Math.min(...e)));
+  return [Math.min(...e) + m, Math.max(...e) - m];
+}
+
 const poly = (pts) => pts.map(([x, y], i) => `${fmt(x, 3)} ${fmt(y, 3)} ${i ? 'l' : 'm'}`).join(' ') + ' h f';
 /** Trait de soulignement : même nature (trait ou rectangle plein) que l'original. */
 const bar = (inv, u, n, a, b, y, h, rgb, line) => {
@@ -294,20 +367,20 @@ const bar = (inv, u, n, a, b, y, h, rgb, line) => {
   return `${c} rg ` + poly([[a, y - h / 2], [b, y - h / 2], [b, y + h / 2], [a, y + h / 2]].map(P));
 };
 
-/** Redessine des lignes telles quelles, déplacées de (ds, dt) et/ou recolorées. */
-function relocate(edit, it, lines, { ds = 0, dt = 0, color = null } = {}) {
+/** Redessine des lignes telles quelles, déplacées de (ds, dt) et/ou recolorées. tags : identité de chaque ligne, sinon la sienne. */
+function relocate(edit, it, lines, { ds = 0, dt = 0, color = null, tags = null } = {}) {
   const { u, n } = lines[0], set = new Set(), segs = [], bars = [];
   let anchor = null, box = null, top = null;
   const memo = new Map();
   const tint = (st) => { if (!color) return st; let r = memo.get(st); if (!r) memo.set(st, (r = { ...st, color })); return r; };
-  for (const L of lines) {
-    const runs = [...L.runs, ...L.shadows];
+  for (const [i, L] of lines.entries()) {
+    const runs = [...L.runs, ...L.shadows], mark = markOf(tags ? tags[i] : L.tag);
     for (const r of runs) {
       let seg = null;
       for (const g of r.glyphs) {
         set.add(g); if (!anchor || g.show.id > anchor.id) anchor = g.show;
         const st = tint(styleOf(g.show)), t = g.t + dt;
-        if (!seg || seg.st !== st || Math.abs(seg.t - t) > 0.004 * st.em) { seg = { st, t, para: g.show.bt, glyphs: [] }; segs.push(seg); }
+        if (!seg || seg.st !== st || Math.abs(seg.t - t) > 0.004 * st.em) { seg = { st, t, mark, glyphs: [] }; segs.push(seg); }
         seg.glyphs.push({ s: g.s + ds, t, bytes: g.show.font.bytesOf(g.g), w: g.nat });
       }
     }
@@ -320,7 +393,7 @@ function relocate(edit, it, lines, { ds = 0, dt = 0, color = null } = {}) {
   }
   edit.removeGlyphs(set);
   const tg = edit.target(anchor, box, lines[0].em), inv = invert(tg.gs.ctm);
-  edit.put(tg, (bars.length ? 'q\n' + bars.map((b) => bar(inv, u, n, ...b)).join('\n') + '\nQ\n' : '') + emitSegments(edit, tg, segs.filter((x) => x.glyphs.length), u, n));
+  edit.put(tg, group((bars.length ? 'q\n' + bars.map((b) => bar(inv, u, n, ...b)).join('\n') + '\nQ\n' : '') + emitSegments(edit, tg, segs.filter((x) => x.glyphs.length), u, n)));
   return top;
 }
 
@@ -382,25 +455,40 @@ export async function editText(doc, page, model, lines, o) {
       e.deco = deco.filter((d) => (e.s + e.e) / 2 > d.a - 0.05 * L.em && (e.s + e.e) / 2 < d.b + 0.05 * L.em);
       old.push(e);
     }
-    if (i + 1 < lines.length) { if (!L.soft) old.push({ ch: '\n', line: i, brk: 'hard' }); else if (!L.hyph) old.push({ ch: ' ', line: i, brk: 'soft' }); }
+    if (i + 1 === lines.length) return;
+    if (!L.soft) old.push({ ch: '\n', line: i, brk: 'hard' });
+    else if (!L.hyph) old.push({ ch: ' ', line: i, brk: 'soft' });
+    else if (L.hyph === 1) old[old.length - 1].ch = SHY; // mot coupé : le trait n'existe qu'en fin de ligne
   });
-  let txt = o.text === undefined ? old.map((e) => e.ch) : Array.from(o.text.replace(/\r\n?/g, '\n').replace(/\t/g, '    ').normalize('NFC'));
+  let txt = o.text === undefined ? old.map((e) => e.ch) : Array.from(o.text.replace(/\r\n?/g, '\n').replace(/\t/g, '    ').replace(/\u00ad/g, '').normalize('NFC'));
   while (txt.length && /\s/.test(txt[txt.length - 1])) txt.pop();
   const removeAll = !txt.length || !txt.some((c) => c !== ' ' && c !== '\n');
 
   const dx = o.dx || 0, dy = o.dy || 0, ds = dx * u[0] + dy * u[1], dt = dx * n[0] + dy * n[1];
   const align = o.align || o.autoAlign || 'left';
   const restyled = k !== 1 || o.face !== undefined || o.bold !== undefined || o.italic !== undefined;
-  const cosmetic = !!(o.color || ds || dt || o.scan);
+  const moved = !!(ds || dt), realigned = !!(o.align && o.align !== o.autoAlign);
+  const cosmetic = !!(o.color || moved || o.scan);
 
   // --- correspondances
-  const { map, prefix, suffix } = o.text === undefined ? { map: txt.map((_, i) => i), prefix: txt.length, suffix: txt.length } : alignText(old.map((e) => e.ch), txt);
-  if (!removeAll && prefix === txt.length && txt.length === old.length && !restyled && !cosmetic && !(o.align && o.align !== o.autoAlign)) return null;
+  let map, prefix, suffix;
+  if (o.text === undefined) { map = txt.map((_, i) => i); prefix = suffix = txt.length; } else ({ txt, map, prefix, suffix } = matchText(old, txt));
+  if (!removeAll && prefix === txt.length && txt.length === old.length && !restyled && !cosmetic && !realigned) return null;
 
-  const reflow = o.text !== undefined || restyled || (o.align && o.align !== o.autoAlign);
+  const next = idsOf(it), tagged = lines.some((L) => L.tag);
+  const reflow = o.text !== undefined || restyled || realigned;
   if (!reflow && !o.scan) {
-    const top = relocate(edit, it, lines, { ds, dt, color: o.color });
-    if (ds || dt) { shiftLinks(edit, lines, dx, dy); commitLinks(edit); }
+    let tags = null;
+    if (moved) { // un texte déplacé forme un bloc à part, avec le même découpage
+      const B = next(), ids = new Map();
+      tags = lines.map((L) => {
+        if (!ids.has(L.unit)) ids.set(L.unit, next());
+        const A = Math.max(1, ALIGN.indexOf(L.unit.align)), b = L.unit.lines.length > 1 ? L.block.lines : null, R = b ? Math.max(...b.map((x) => x.s1)) : 0;
+        return { U: ids.get(L.unit), P: L.tag ? L.tag.P : 0, E: L.hyph || 0, B, A, W: L.tag ? L.tag.W : b ? R - (A === 2 || A === 3 ? Math.min(...b.map((x) => x.s0)) : L.s0) : 0 };
+      });
+    } else if (tagged) tags = lines.map((L) => L.tag || { U: 0 });
+    const top = relocate(edit, it, lines, { ds, dt, color: o.color, tags });
+    if (moved) { shiftLinks(edit, lines, dx, dy); commitLinks(edit); }
     return { page: edit.finish(), anchor: top, report };
   }
 
@@ -461,6 +549,10 @@ export async function editText(doc, page, model, lines, o) {
     const ch = txt[j], oi = map[j], e = oi >= 0 ? old[oi] : null;
     if (ch === '\n') { atoms.push({ nl: true, i0: oi, i1: oi, j }); j++; continue; }
     const st = restyle(src[j].st), from = e && !e.brk ? e : src[j].e, deco = from.deco, links = from.links;
+    if (ch === SHY) { // visible seulement si la ligne s'arrête là
+      const g = e.g; atoms.push({ ch, shy: true, st, i0: oi, i1: oi, j, deco, links, draw: st.want ? null : [{ st, bytes: g.show.font.bytesOf(g.g), w: g.nat * k, ds: 0, dt: (g.t - lines[e.line].t) * k }], hw: g.nat * k, nat: 0, vis: 0 });
+      j++; continue;
+    }
     if (e && e.g && !st.want) {
       let ok = e.sub === 0;
       for (let q = 1; q < e.n && ok; q++) ok = map[j + q] === oi + q;
@@ -499,13 +591,14 @@ export async function editText(doc, page, model, lines, o) {
   const toApp = async (list, why) => {
     const out = [];
     for (const a of list) {
-      for (const ch of Array.from(a.ch)) {
+      for (const ch of Array.from(a.shy ? '-' : a.ch)) {
         const nf = near.get(a.st.pdf), id = a.st.want || faceId(nf.key, a.st.bold || nf.bold, a.st.italic);
         let st = await appOf(a.st, id), g = st.app.encode(ch);
         if (!g) { for (const alt of [faceId('arimo', a.st.bold, a.st.italic), 'symboles-R']) { const s2 = await appOf(a.st, alt); g = s2.app.encode(ch); if (g) { st = s2; break; } } }
         if (!g) { if (!report.missing.includes(ch)) report.missing.push(ch); continue; }
         if (why && !report.fallback) report.fallback = { family: FAMILY.get(st.app.key).label, chars: why };
         const w = g.w * st.size * st.Tz * st.ux, lift = a.lift ?? (a.draw && a.draw[0] ? a.draw[0].dt : 0);
+        if (a.shy) { out.push({ ...a, st, draw: [{ st, bytes: g.bytes, w, ds: 0, dt: lift }], hw: w, conv: true }); continue; }
         out.push({ ch, st, space: a.space, i0: a.i0, i1: a.i1, j: a.j, deco: a.deco, links: a.links, draw: [{ st, bytes: g.bytes, w, ds: 0, dt: lift }], nat: w, vis: a.space ? 0 : w, conv: true });
       }
     }
@@ -542,15 +635,23 @@ export async function editText(doc, page, model, lines, o) {
   // --- mise en lignes
   const lead = lines.length > 1 ? med(lines.slice(1).map((L, i) => lines[i].t - L.t)) : block && block.lines.length > 1 ? med(block.lines.slice(1).map((L, i) => block.lines[i].t - L.t)) : 1.2 * lines[0].em;
   const cont = lines.slice(1).filter((L, i) => lines[i].soft).map((L) => L.s0);
-  const first = lines[0].s0, contLeft = cont.length ? med(cont) : lines.length > 1 ? med(lines.slice(1).map((l) => l.s0)) : first;
-  const bl = lines.length > 1 && block ? block.lines : lines;
-  const boxL = Math.min(...lines.map((l) => l.s0)), boxR = lines.length > 1 ? Math.max(...bl.map((l) => l.s1)) : lines[0].s1;
+  const bullet = lines.length === 1 && !/^[\u2013\u2014]/.test(lines[0].text) ? markerEnd(lines[0]) : null; // la suite d'une puce s'aligne sur son texte
+  let first = lines[0].s0, contLeft = cont.length ? med(cont) : lines.length > 1 ? med(lines.slice(1).map((l) => l.s0)) : bullet ?? first;
+  const bl = lines.length > 1 && block ? block.lines : lines, part = lines.length < lines[0].unit.lines.length;
+  let boxL = Math.min(...lines.map((l) => l.s0)), boxR = lines.length > 1 ? Math.max(...bl.map((l) => l.s1)) : lines[0].s1;
+  const noted = part ? [] : lines.map(tagBox).filter(Boolean); let known = noted.length === lines.length;
+  if (known) { boxL = Math.min(...noted.map((b) => b[0])); boxR = Math.max(...noted.map((b) => b[1])); }
+  else if (realigned && lines.length === 1 && !part) { // ligne seule : alignée dans sa cellule ou dans la colonne
+    [boxL, boxR] = roomOf(model, lines[0]); known = true; if (align === 'left') first = contLeft = boxL;
+  }
   const corners = [[geom.box[0], geom.box[1]], [geom.box[2], geom.box[1]], [geom.box[2], geom.box[3]], [geom.box[0], geom.box[3]]].map(([x, y]) => x * u[0] + y * u[1]);
   const pl = Math.min(...corners), pr = Math.max(...corners), mR = Math.max(6, Math.min(28, pr - boxR)), mL = Math.max(6, Math.min(28, boxL - pl));
-  const cen = lines.length > 1 && align === 'center' && !o.align ? med(bl.map((l) => (l.s0 + l.s1) / 2)) : (boxL + boxR) / 2;
+  const cen = !known && lines.length > 1 && align === 'center' && !o.align ? med(bl.map((l) => (l.s0 + l.s1) / 2)) : (boxL + boxR) / 2;
   // Sans retour automatique (ligne seule, adresse, liste), la ligne peut s'étendre jusqu'à la marge de la page
-  const single = !lines.some((l, i) => l.soft && i < lines.length - 1);
+  const single = !known && !lines.some((l, i) => l.soft && i < lines.length - 1);
+  const flush = realigned && (o.autoAlign === 'center' || o.autoAlign === 'right'); // plus de décalage propre à chaque ligne
   const leftOf = (i, paraStart, atom) => {
+    if (flush) return boxL;
     if (!paraStart) return contLeft;
     if (i === 0) return first;
     const e = atom && atom.i0 >= 0 ? old[atom.i0] : null;
@@ -562,25 +663,28 @@ export async function editText(doc, page, model, lines, o) {
     return (single ? Math.max(boxR, pr - mR) : boxR) - x0 + 0.02 * lines[0].em * k;
   };
 
-  const own = (lines[0].glyphs[0].show.marks || []).some((m) => m.tag === 'MDFtexte'); // texte ajouté avec l'app
-  let plan = []; // { atoms, i (indice de ligne), hard, keep }
+  // Lignes hors de la partie modifiée : même découpage ; inutile de les réécrire si leur aspect ne change pas
+  const steady = !restyled && !realigned, stay = steady && !cosmetic;
+  const dashed = (a) => (a.shy ? { ...a, shy: false, adv: a.hw, vis: a.hw } : a);
+  let plan = []; // { atoms | from (ligne reprise), i (indice de ligne), hard, para, E, keep }
   if (removeAll) plan = [];
   else {
     // Les lignes situées avant la modification gardent leur découpage et leur place.
     let from = 0, line = 0;
-    if (!restyled && !own && !(o.align && o.align !== o.autoAlign)) {
+    if (steady) {
       const pOld = Math.min(prefix, old.length - 1);
       let lp = lines.length - 1; while (lp > 0 && startOf[lp] > pOld) lp--;
       if (prefix >= old.length) lp = lines.length - 1;
       if (lp > 0 && lines[lp - 1].soft) { let sp = false; for (let q = startOf[lp]; q < Math.min(prefix, old.length); q++) if (old[q].ch === ' ') sp = true; if (!sp) lp--; }
       line = lp;
       while (from < atoms.length && atoms[from].j < startOf[lp]) from++;
-      for (let q = 0; q < lp; q++) plan.push({ i: q, keep: true });
+      for (let q = 0; q < lp; q++) plan.push({ i: q, from: q, keep: stay, para: !q || !lines[q - 1].soft, E: lines[q].hyph });
     }
     let cur = [], w = 0, brk = -1, para = line === 0 || !lines[line - 1].soft;
     const close = (list, hard) => {
       let a = 0, b = list.length; while (a < b && list[a].space) a++; while (b > a && list[b - 1].space) b--;
-      plan.push({ atoms: list.slice(a, b), i: plan.length, hard, para }); para = hard;
+      const z = list[list.length - 1], E = hard || !z || z.space ? 0 : z.shy ? 1 : list === cur ? (/[-\u2010]$/.test(z.ch) ? lines[lines.length - 1].hyph : 0) : 2;
+      plan.push({ atoms: list.slice(a, b).filter((x, i, l) => !x.shy || (!hard && i === l.length - 1)).map(dashed), i: plan.length, hard, para, E }); para = hard;
     };
     const sfx = txt.length - suffix;
     let q = from;
@@ -589,11 +693,11 @@ export async function editText(doc, page, model, lines, o) {
     while (q < atoms.length) {
       // Rattrapage : la suite est identique et commence une ancienne ligne -> on garde ses coupures
       const a = atoms[q];
-      if (!cur.length && q > from && !restyled && !own && a.i0 >= 0 && a.j >= sfx && !a.nl) {
+      if (!cur.length && q > from && steady && a.i0 >= 0 && a.j >= sfx && !a.nl) {
         const ol = startOf.indexOf(a.i0);
         if (ol > 0 && atoms.slice(q).every((x) => !x.conv)) {
           const shift = plan.length - ol;
-          for (let z = ol; z < lines.length; z++) plan.push({ i: z + shift, keep: shift === 0, from: z, shift });
+          for (let z = ol; z < lines.length; z++) plan.push({ i: z + shift, keep: stay && !shift && !tagged, from: z, para: z === ol ? para : !lines[z - 1].soft, E: lines[z].hyph });
           q = atoms.length; cur = null; break;
         }
       }
@@ -608,16 +712,39 @@ export async function editText(doc, page, model, lines, o) {
       }
       cur.push(a); w += a.adv;
       const nx = atoms[q + 1];
-      const glue = a.nb || (nx && /^[:;!?»%€)\]]/.test(nx.ch || '')) || (cur.length > 1 && cur[cur.length - 2].ch === '«');
+      const glue = a.nb || (nx && /^[:;!?»\u226b%€)\]]/.test(nx.ch || '')) || (cur.length > 1 && /[«\u226a]/.test(cur[cur.length - 2].ch));
       if (a.space && !glue) brk = cur.length;
-      else if (a.ch === '-' && cur.length > 3 && nx && /^[a-zà-ÿ]/i.test(nx.ch || '')) brk = cur.length;
+      else if (a.shy) { if (w + a.hw <= limit) brk = cur.length; } else if (a.ch === '-' && cur.length > 3 && nx && /^[a-zà-ÿ]/i.test(nx.ch || '')) brk = cur.length;
       q++;
     }
-    if (cur && cur.length) close(cur, true);
+    if (cur && cur.length) close(cur, !(part && lines[lines.length - 1].soft));
+  }
+
+  // --- identité : un bloc modifié reste un seul bloc, distinct de ses voisins, avec son alignement et sa largeur
+  const A = ALIGN.indexOf(align), wrapped = known || !single || plan.some((p) => p.atoms && !p.hard);
+  const noteOf = (p, x0) => markOf(p.tag && { ...p.tag, E: p.E || 0, A, W: wrapped && !part ? (A === 2 || A === 3 ? widthMax(0) : widthMax(0) - x0 - 0.02 * lines[0].em * k) : p.tag.W });
+  {
+    const unit = lines[0].unit, t0 = lines[0].tag, solo = lines.every((L) => L.unit === unit), groups = [], still = [];
+    for (const p of plan) { if (p.para || !groups.length) groups.push([]); groups[groups.length - 1].push(p); }
+    const B = moved ? next() : lines.every((L) => L.B === lines[0].B) ? lines[0].B : 0;
+    const U = !solo ? 0 : t0 && !moved ? t0.U : next(); let P = solo && t0 ? Math.max(...unit.lines.map((L) => L.tag.P)) : 0;
+    groups.forEach((g, i) => {
+      const kept = g.filter((p) => p.keep), kt = kept.length ? lines[kept[0].from].tag : null; let t;
+      if (kt) t = kt;
+      else if (solo) t = { U, B, P: !i ? (t0 ? t0.P : 0) : ++P, W: part && t0 ? t0.W : 0 };
+      else if (kept.length === g.length) return;
+      else t = { U: next(), B, P: 0 };
+      for (const p of g) { p.tag = t; if (p.keep && !kt) still.push([lines[p.from], p]); }
+    });
+    if (solo && !t0 && !moved && part) { // une seule ligne modifiée : le reste du paragraphe reçoit la même identité
+      const at = unit.lines.indexOf(lines[0]), last = groups.length ? groups[groups.length - 1][0].tag : null;
+      if (last) unit.lines.forEach((L, i) => { if (!lines.includes(L)) still.push([L, { E: L.hyph, tag: i < at ? groups[0][0].tag : last }]); });
+    }
+    if (still.length && !edit.markLines(still.map(([L, p]) => [L, noteOf(p, L.s0)]))) for (const p of plan) p.tag = tagged ? { U: 0 } : null;
   }
 
   // --- ce qui disparaît, ce qui se redessine
-  const keepLines = new Set(plan.filter((p) => p.keep).map((p) => p.from ?? p.i));
+  const keepLines = new Set(plan.filter((p) => p.keep).map((p) => p.from));
   const gone = new Set(), decoGone = new Set(); let anchor = null;
   lines.forEach((L, i) => {
     if (keepLines.has(i)) return;
@@ -630,10 +757,10 @@ export async function editText(doc, page, model, lines, o) {
   edit.removeGlyphs(gone);
   for (const d of decoGone) edit.removeThin(d.thin);
 
-  const segs = [], polys = []; let top = null, box = null, paraN = 0;
+  const segs = [], polys = []; let top = null, box = null;
   const grow = (s, t) => { const x = s * u[0] + t * n[0], y = s * u[1] + t * n[1]; box = box ? [Math.min(box[0], x), Math.min(box[1], y), Math.max(box[2], x), Math.max(box[3], y)] : [x, y, x, y]; };
   const lineT = (i) => dt + (k !== 1 ? lines[0].t - i * lead * k : i < lines.length ? lines[i].t : lines[lines.length - 1].t - (i - lines.length + 1) * lead);
-  const drawLine = (list, x0, t, L0) => {
+  const drawLine = (list, x0, t, L0, mark) => {
     let s = x0; const placed = [];
     for (const a of list) { placed.push([a, s]); s += a.adv; }
     const lastA = list[list.length - 1];
@@ -644,7 +771,7 @@ export async function editText(doc, page, model, lines, o) {
       let seg = null;
       for (const [a, x] of placed) for (const d of a.draw) {
         const g = { s: x + d.ds + ox, t: t + d.dt + ot, bytes: d.bytes, w: d.w };
-        if (!seg || seg.st !== d.st || Math.abs(seg.t - g.t) > 0.004 * d.st.em) { seg = { st: d.st, t: g.t, para: paraN, glyphs: [] }; segs.push(seg); }
+        if (!seg || seg.st !== d.st || Math.abs(seg.t - g.t) > 0.004 * d.st.em) { seg = { st: d.st, t: g.t, mark, glyphs: [] }; segs.push(seg); }
         seg.glyphs.push(g);
         if (!top) top = { x: g.s * u[0] + g.t * n[0], y: g.s * u[1] + g.t * n[1] };
       }
@@ -681,13 +808,12 @@ export async function editText(doc, page, model, lines, o) {
   for (const l of touched) for (const [a, b, i] of Object.values(l.kept || {})) { const L = lines[i]; l.boxes.push(bboxOf([[a, L.t - 0.24 * L.em], [b, L.t - 0.24 * L.em], [b, L.t + 0.85 * L.em], [a, L.t + 0.85 * L.em]].map(([x, y]) => [x * u[0] + y * n[0], x * u[1] + y * n[1]]))); }
 
   for (const p of plan) {
-    if (p.para) paraN++;
     if (p.keep) continue;
     if (p.from !== undefined) { // ligne identique, seulement décalée verticalement
       const L = lines[p.from];
-      const list = atoms.filter((a) => a.i0 >= 0 && !a.nl && old[a.i0].line === p.from && !old[a.i0].brk);
+      const list = atoms.filter((a) => a.i0 >= 0 && !a.nl && old[a.i0].line === p.from && !old[a.i0].brk).map(dashed);
       restoreSteps(list, old);
-      drawLine(list, L.s0 + ds, lineT(p.i), L);
+      drawLine(list, L.s0 + ds, lineT(p.i), L, noteOf(p, L.s0));
       continue;
     }
     if (!p.atoms.length) continue;
@@ -701,7 +827,7 @@ export async function editText(doc, page, model, lines, o) {
       const sp = p.atoms.filter((a) => a.space); const slack = boxR - x0 - width;
       if (sp.length && slack > -0.4 * sp.length * lines[0].em * k * 0.26 && slack < sp.length * 0.9 * lines[0].em * k) for (const a of sp) a.adv += slack / sp.length;
     }
-    drawLine(p.atoms, x0 + ds, lineT(p.i), L0);
+    drawLine(p.atoms, x0 + ds, lineT(p.i), L0, noteOf(p, x0));
   }
 
   // --- texte d'une page numérisée : on recouvre l'image avant d'écrire
@@ -727,7 +853,7 @@ export async function editText(doc, page, model, lines, o) {
       out += 'Q\n';
     }
     if (segs.length) out += emitSegments(edit, tg, segs, u, n);
-    edit.put(tg, out);
+    edit.put(tg, group(out));
   }
   if (o.text !== undefined) for (const l of touched) if (l.boxes.length && !l.kept) { const t = newTarget(edit.ctx, l.d, was.get(l), l.now || ''); if (t) { l.uri = t; report.link = t.replace(/^(mailto|tel):/i, ''); } }
   // Le texte prend plus de place qu'avant : la suite de la colonne se décale si elle le peut
@@ -793,7 +919,7 @@ function commitLinks(edit) {
 function newTarget(ctx, d, before, after) {
   const A = get(ctx, d, 'A'); if (!(A instanceof PDFDict) || nameOf(get(ctx, A, 'S')) !== 'URI') return null;
   const v = get(ctx, A, 'URI'), uri = v && v.asBytes ? new TextDecoder().decode(v.asBytes()) : ''; if (!uri) return null;
-  const o = before.trim(), n = after.trim(); if (o.length < 4 || !n || o === n) return null;
+  const o = before.replace(/\u00ad/g, '').trim(), n = after.replace(/\u00ad/g, '').trim(); if (o.length < 4 || !n || o === n) return null;
   const digits = (x) => x.replace(/\D/g, '');
   if (/^tel:/i.test(uri) && digits(o).length > 5 && digits(uri).endsWith(digits(o).replace(/^0/, '')) && digits(n).length > 5) return 'tel:' + n.replace(/[^\d+]/g, '');
   const at = uri.toLowerCase().indexOf(o.toLowerCase()); if (at < 0 || /\s/.test(n)) return null;
@@ -808,17 +934,18 @@ const viewAxes = (geom) => {
   return { u: [m[0], m[1]], n: [-m[2], -m[3]] };
 };
 
-/** o : { x, y (coin haut-gauche, repère affiché), text, size, color, face, bold, italic, align, width } */
+/** o : { x, y (haut du texte, repère affiché), x2 (bord droit de la zone, sinon x), text, size, color, face, bold, italic, align } */
 export async function addText(doc, page, model, o) {
   const { it, geom } = model, edit = new PageEdit(doc, page, it), { u, n } = viewAxes(geom);
   const report = { fallback: null, missing: [] };
   const base = { size: o.size, Tz: 1, lin: [u[0], u[1], n[0], n[1]], ux: 1, ny: 1, em: o.size, Tr: 0, ca: 1, color: o.color, Tc: 0 };
   const st0 = { ...base, app: await doc.faces.get(faceId(o.face || 'arimo', o.bold, o.italic)) };
   const alts = [];
-  const p0 = apply(geom.fromView, o.x, o.y);
+  const x2 = o.x2 ?? o.x, ax = o.align === 'right' ? x2 : o.align === 'center' ? (o.x + x2) / 2 : o.x; // le point touché est le début, le milieu ou la fin
+  const p0 = apply(geom.fromView, ax, o.y);
   const s0 = p0[0] * u[0] + p0[1] * u[1], t0 = p0[0] * n[0] + p0[1] * n[1] - 0.82 * o.size;
-  const rows = o.text.replace(/\r\n?/g, '\n').replace(/\t/g, '    ').normalize('NFC').split('\n');
-  const laid = []; let para = 0;
+  const rows = o.text.replace(/\r\n?/g, '\n').replace(/\t/g, '    ').replace(/\u00ad/g, '').normalize('NFC').split('\n');
+  const laid = []; let para = 0, W = 0;
   for (const row of rows) {
     let gl = [], w = 0;
     for (const ch of Array.from(row)) {
@@ -828,28 +955,28 @@ export async function addText(doc, page, model, o) {
       gl.push({ st, bytes: g.bytes, w: g.w * o.size, s: w, sp: ch === ' ' }); w += g.w * o.size;
     }
     // Retour automatique avant le bord de la page
-    const max = Math.max(60, geom.w - o.x - 14);
+    const max = Math.max(60, o.align === 'right' ? ax - 14 : o.align === 'center' ? 2 * Math.min(ax, geom.w - ax) - 28 : geom.w - ax - 14);
     while (w > max) {
       let k = gl.findIndex((g) => g.s + g.w > max); while (k > 0 && !gl[k - 1].sp) k--;
       if (k <= 0) break;
       const rest = gl.slice(k), x0 = rest[0].s; gl = gl.slice(0, k); while (gl.length && gl[gl.length - 1].sp) gl.pop();
-      const e = gl[gl.length - 1]; laid.push({ gl, w: e ? e.s + e.w : 0, para }); gl = rest.map((g) => ({ ...g, s: g.s - x0 })); w -= x0;
+      const e = gl[gl.length - 1]; laid.push({ gl, w: e ? e.s + e.w : 0, para }); gl = rest.map((g) => ({ ...g, s: g.s - x0 })); w -= x0; W = max;
     }
     laid.push({ gl, w, para }); para++;
   }
-  const W = Math.max(...laid.map((l) => l.w)), segs = []; let top = null;
+  const next = idsOf(it), U = next(), B = next(), A = Math.max(1, ALIGN.indexOf(o.align)), segs = []; let top = null;
   laid.forEach((l, i) => {
-    const off = s0 + (o.align === 'right' ? W - l.w : o.align === 'center' ? (W - l.w) / 2 : 0), t = t0 - i * 1.2 * o.size;
+    const off = s0 - (o.align === 'right' ? l.w : o.align === 'center' ? l.w / 2 : 0), t = t0 - i * 1.2 * o.size;
     let seg = null;
     for (const g of l.gl) {
-      if (!seg || seg.st !== g.st) { seg = { st: g.st, para: l.para, glyphs: [] }; segs.push(seg); }
+      if (!seg || seg.st !== g.st) { seg = { st: g.st, mark: markOf({ U, P: l.para, B, A, W }), glyphs: [] }; segs.push(seg); }
       seg.glyphs.push({ s: g.s + off, t, bytes: g.bytes, w: g.w });
     }
     if (!top && l.gl.length) top = { x: off * u[0] + t * n[0], y: off * u[1] + t * n[1] };
   });
   if (!segs.length) return report.missing.length ? { page: null, report } : null;
   const tg = { c: it.root, pos: null, gs: { ctm: IDENT, clip: null, ca: 1 } };
-  edit.put(tg, '/MDFtexte BMC\n' + emitSegments(edit, tg, segs, u, n) + '\nEMC');
+  edit.put(tg, group(emitSegments(edit, tg, segs, u, n)));
   return { page: edit.finish(), anchor: top, report };
 }
 

@@ -55,7 +55,7 @@ export class Merge {
     this.busy = true; this.go.disabled = true; this.go.lastChild.textContent = 'Fusion en cours…';
     try {
       const r = await call('merge', { files: this.items.map((i) => ({ name: i.name, bytes: i.bytes, password: i.password })) });
-      const id = await addDoc(this.name.value || 'Fusion', r.bytes, r.pages); this.items = []; this.openDoc(id); toast(`${plural(r.pages, 'page')} réunies dans un seul PDF.`);
+      const id = await addDoc(this.name.value || 'Fusion', r.bytes, r.pages, this.items.some((i) => i.password)); this.items = []; this.openDoc(id); toast(`${plural(r.pages, 'page')} réunies dans un seul PDF.`);
     } catch (e) { console.error(e); toast(explain(e), { ms: 7000 }); this.draw(); } finally { this.busy = false; }
   }
 }
