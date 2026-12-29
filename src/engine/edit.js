@@ -1,8 +1,9 @@
 // Modification d'une page : réécrit uniquement les opérateurs concernés, le reste du flux
 // est conservé à l'octet près. Le texte supprimé est réellement retiré du fichier.
 import { Dict, Name } from './lexer.js';
-import { FAMILY, faceId, matchFamily } from './appfonts.js';
-import { bboxOf } from './interpret.js';
+import { FAMILY, faceId, similarFace } from './appfonts.js';
+import { bboxOf, pageGeometry } from './interpret.js';
+import { unitQuad } from './layout.js';
 import { rgbOf } from './color.js';
 import {
   IDENT, N, PDFArray, PDFDict, PDFName, PDFNumber, PDFRawStream, PDFRef, apply, concat, deref, fmt, fmtM, get, invert, latin1, mul, nameOf, numsOf, pdfName,
@@ -191,7 +192,7 @@ function styleOf(sh) {
     const u = [a / l, b / l], sg = det < 0 ? -1 : 1, n = [-u[1] * sg, u[0] * sg];
     s = {
       pdf: sh.font, name: sh.fontName, ctx: sh.ctx, size: sh.size, Tz: sh.Tz, lin: sh.lin, ux: l, ny: Math.abs(c * n[0] + d * n[1]) || 1,
-      fill: sh.fill, stroke: sh.stroke, Tr: sh.Tr, lw: sh.lw, ca: sh.ca, caGs: sh.caGs, Tc: sh.Tc,
+      fill: sh.fill, stroke: sh.stroke, Tr: sh.Tr, lw: sh.lw, ca: sh.ca, caGs: sh.caGs, Tc: sh.Tc, Tw: sh.Tw,
       bold: sh.font.bold, italic: sh.font.italic,
     };
     s.em = s.size * s.ny * sh.font.emScale;
@@ -274,18 +275,23 @@ function decorations(it, L) {
     const ss = th.pts.map((p) => p[0] * u[0] + p[1] * u[1]), ts = th.pts.map((p) => p[0] * n[0] + p[1] * n[1]);
     const a = Math.min(...ss), b = Math.max(...ss), c = Math.min(...ts), d = Math.max(...ts);
     const sc = Math.sqrt(Math.abs(th.gs.ctm[0] * th.gs.ctm[3] - th.gs.ctm[1] * th.gs.ctm[2])) || 1;
-    const h = th.painted === 'fill' ? d - c : Math.max(0.35, th.gs.lw * sc) + (d - c);
+    const line = th.painted === 'stroke' && d - c < 0.05, h = th.painted === 'fill' ? d - c : line ? th.gs.lw * sc : Math.max(0.35, th.gs.lw * sc) + (d - c);
     if (h > 0.15 * L.em || b - a < 0.35 * L.em || b - a < 2 * h) continue;
     const o = ((c + d) / 2 - L.t) / L.em;
     if (!((o >= -0.34 && o <= -0.02) || (o >= 0.14 && o <= 0.44))) continue;
     if (a < L.s0 - 0.4 * L.em || b > L.s1 + 0.45 * L.em) continue;
-    out.push({ thin: th, a, b, dt: (c + d) / 2 - L.t, h, paint: th.painted === 'fill' ? th.gs.fill : th.gs.stroke });
+    out.push({ thin: th, a, b, dt: (c + d) / 2 - L.t, h, line, paint: th.painted === 'fill' ? th.gs.fill : th.gs.stroke });
   }
   return (L.deco = out);
 }
 
 const poly = (pts) => pts.map(([x, y], i) => `${fmt(x, 3)} ${fmt(y, 3)} ${i ? 'l' : 'm'}`).join(' ') + ' h f';
-const bar = (inv, u, n, a, b, y, h, rgb) => `${rgb.map((v) => fmt(v)).join(' ')} rg ` + poly([[a, y - h / 2], [b, y - h / 2], [b, y + h / 2], [a, y + h / 2]].map(([s, t]) => apply(inv, s * u[0] + t * n[0], s * u[1] + t * n[1])));
+/** Trait de soulignement : même nature (trait ou rectangle plein) que l'original. */
+const bar = (inv, u, n, a, b, y, h, rgb, line) => {
+  const P = ([s, t]) => apply(inv, s * u[0] + t * n[0], s * u[1] + t * n[1]), c = rgb.map((v) => fmt(v)).join(' ');
+  if (line) { const [p, q] = [P([a, y]), P([b, y])], sc = Math.sqrt(Math.abs(inv[0] * inv[3] - inv[1] * inv[2])); return `[] 0 d 0 J ${fmt(h * sc, 3)} w ${c} RG ${fmt(p[0], 3)} ${fmt(p[1], 3)} m ${fmt(q[0], 3)} ${fmt(q[1], 3)} l S`; }
+  return `${c} rg ` + poly([[a, y - h / 2], [b, y - h / 2], [b, y + h / 2], [a, y + h / 2]].map(P));
+};
 
 /** Redessine des lignes telles quelles, déplacées de (ds, dt) et/ou recolorées. */
 function relocate(edit, it, lines, { ds = 0, dt = 0, color = null } = {}) {
@@ -304,7 +310,7 @@ function relocate(edit, it, lines, { ds = 0, dt = 0, color = null } = {}) {
         seg.glyphs.push({ s: g.s + ds, t, bytes: g.show.font.bytesOf(g.g), w: g.nat });
       }
     }
-    for (const d of decorations(it, L)) { edit.removeThin(d.thin); bars.push([d.a + ds, d.b + ds, L.t + d.dt + dt, d.h, color ? rgbOf(color) : d.paint.rgb || [0, 0, 0]]); }
+    for (const d of decorations(it, L)) { edit.removeThin(d.thin); bars.push([d.a + ds, d.b + ds, L.t + d.dt + dt, d.h, color ? rgbOf(color) : d.paint.rgb || [0, 0, 0], d.line]); }
     for (const [s, t] of [[L.s0 - 0.05 * L.em, L.t - 0.25 * L.em], [L.s1 + 0.05 * L.em, L.t + 0.85 * L.em]]) {
       const x = (s + ds) * u[0] + (t + dt) * n[0], y = (s + ds) * u[1] + (t + dt) * n[1];
       box = box ? [Math.min(box[0], x), Math.min(box[1], y), Math.max(box[2], x), Math.max(box[3], y)] : [x, y, x, y];
@@ -397,7 +403,10 @@ export async function editText(doc, page, model, lines, o) {
   }
 
   // --- style de chaque caractère
-  const memo = new Map();
+  const memo = new Map(), near = new Map();
+  for (const L of lines) for (const r of L.runs) { const f = r.show.font; if (!near.has(f)) near.set(f, null); }
+  const similar = async () => { for (const f of near.keys()) if (!near.get(f)) near.set(f, await similarFace(f, doc.faces)); };
+  if (o.face === undefined && (o.bold !== undefined || o.italic !== undefined)) await similar();
   const restyle = (st) => {
     let r = memo.get(st);
     if (!r) {
@@ -406,7 +415,8 @@ export async function editText(doc, page, model, lines, o) {
       if (o.scan) { r.Tr = 0; r.color = o.color || o.scan.fg; }
       const nb = o.bold !== undefined && o.bold !== st.bold, ni = o.italic !== undefined && o.italic !== st.italic;
       if (o.face !== undefined || nb || ni) {
-        r.want = faceId(o.face || matchFamily(st.pdf), o.bold ?? st.bold, o.italic ?? st.italic);
+        const nf = near.get(st.pdf);
+        r.want = faceId(o.face || nf.key, o.bold ?? (st.bold || !!(nf && nf.bold)), o.italic ?? st.italic);
       }
       memo.set(st, r);
     }
@@ -427,7 +437,11 @@ export async function editText(doc, page, model, lines, o) {
           while (i > oa && !(old[i].g && old[i].ch !== ' ')) i--;
           if (old[i].g) s = styleOfOld(i);
         }
-        if (!s) s = oa > 0 ? styleOfOld(oa - 1) : styleOfOld(ob < old.length ? ob : 0);
+        if (!s) { // insertion : style du mot touché, à gauche d'abord, sinon à droite
+          const glued = j > 0 && txt[j - 1] !== ' ' && txt[j - 1] !== '\n' && txt[j] !== ' ';
+          const right = j1 < txt.length && txt[j1] !== ' ' && txt[j1] !== '\n' && txt[j1 - 1] !== ' ';
+          s = !glued && right && ob < old.length ? styleOfOld(ob) : oa > 0 ? styleOfOld(oa - 1) : styleOfOld(ob < old.length ? ob : 0);
+        }
         src[q] = s;
       }
       j = j1;
@@ -461,7 +475,7 @@ export async function editText(doc, page, model, lines, o) {
     if (ch === ' ') {
       const gap = e && e.gap && !st.want && align !== 'justify' ? e.gap * k : null;
       const enc = st.want || (e && !e.g && !e.brk) ? null : encodeDoc(st, ' ');
-      atoms.push({ ch, st, space: true, i0: oi, i1: oi, j, deco, draw: enc ? [{ st, bytes: enc.bytes, w: adv({ ...st, Tc: 0 }, enc.w), ds: 0, dt: 0 }] : [], nat: gap ?? (enc ? adv(st, enc.w) : st.pdf.spaceWidth * st.size * st.Tz * st.ux), vis: 0, wantSpace: !!st.want });
+      atoms.push({ ch, st, space: true, i0: oi, i1: oi, j, deco, draw: enc ? [{ st, bytes: enc.bytes, w: adv({ ...st, Tc: 0 }, enc.w), ds: 0, dt: 0 }] : [], nat: gap ?? ((enc ? adv(st, enc.w) : st.pdf.spaceWidth * st.size * st.Tz * st.ux) + (align === 'justify' ? 0 : (st.Tw || 0) * k * st.Tz * st.ux)), vis: 0, wantSpace: !!st.want });
       j++; continue;
     }
     const enc = st.want ? null : encodeDoc(st, ch);
@@ -484,7 +498,7 @@ export async function editText(doc, page, model, lines, o) {
     const out = [];
     for (const a of list) {
       for (const ch of Array.from(a.ch)) {
-        const id = a.st.want || faceId(matchFamily(a.st.pdf), a.st.bold, a.st.italic);
+        const nf = near.get(a.st.pdf), id = a.st.want || faceId(nf.key, a.st.bold || nf.bold, a.st.italic);
         let st = await appOf(a.st, id), g = st.app.encode(ch);
         if (!g) { for (const alt of [faceId('arimo', a.st.bold, a.st.italic), 'symboles-R']) { const s2 = await appOf(a.st, alt); g = s2.app.encode(ch); if (g) { st = s2; break; } } }
         if (!g) { if (!report.missing.includes(ch)) report.missing.push(ch); continue; }
@@ -500,6 +514,7 @@ export async function editText(doc, page, model, lines, o) {
     const flush = async () => {
       if (!word.length) return;
       const bad = word.filter((a) => !a.draw);
+      if (bad.some((a) => !a.st.want)) await similar();
       if (bad.length) out.push(...await toApp(word, bad.some((a) => !a.st.want) ? bad.filter((a) => !a.st.want).map((a) => a.ch).join('') : null)); else out.push(...word);
       word = [];
     };
@@ -687,7 +702,7 @@ export async function editText(doc, page, model, lines, o) {
     if (polys.length) {
       out += 'q\n';
       for (const p of polys) {
-        out += bar(inv, u, n, p.a, p.b, p.t + p.d.dt * p.k, p.d.h * Math.max(1, Math.sqrt(p.k)), p.col ? rgbOf(p.col) : p.d.paint.rgb || [0, 0, 0]) + '\n';
+        out += bar(inv, u, n, p.a, p.b, p.t + p.d.dt * p.k, p.d.h * Math.max(1, Math.sqrt(p.k)), p.col ? rgbOf(p.col) : p.d.paint.rgb || [0, 0, 0], p.d.line) + '\n';
       }
       out += 'Q\n';
     }
@@ -896,3 +911,8 @@ export function changeCover(doc, page, model, cv, quad, color) {
   else edit.patch(cv.ctx, cv.start, cv.close, coverOps(bboxOf(quad.map(([x, y]) => apply(model.geom.fromView, x, y))), color));
   return { page: edit.finish() };
 }
+
+export const geometry = pageGeometry;
+export const bbox = bboxOf;
+export const lineQuad = (l, g) => unitQuad([l], g);
+export const unitBox = (lines, g) => bboxOf(unitQuad(lines, g));

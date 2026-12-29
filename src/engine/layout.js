@@ -146,6 +146,16 @@ function finishLine(L) {
   return true;
 }
 
+/** Abscisse du texte après une puce ou un numéro de liste, sinon null. */
+function markerEnd(L) {
+  if (L.mk === undefined) {
+    const m = BULLET.exec(L.text);
+    const c = m ? L.chars[Array.from(m[0]).length] : null;
+    L.mk = c && c.g ? c.g.s : null;
+  }
+  return L.mk;
+}
+
 function firstWordWidth(L) {
   let end = null;
   for (const c of L.chars) { if (c.ch === ' ') break; end = c.g; }
@@ -161,11 +171,12 @@ export function buildLayout(it, geom) {
   for (const bucket of buckets.values()) {
     const { u, n } = bucket[0];
     // Filets verticaux (dans le repère du texte) : séparent les colonnes de tableau
-    const walls = [];
+    const walls = [], rules = [];
     for (const th of it.thin) {
       const ss = th.pts.map((p) => p[0] * u[0] + p[1] * u[1]), ts = th.pts.map((p) => p[0] * n[0] + p[1] * n[1]);
       const a = Math.min(...ss), b = Math.max(...ss), c = Math.min(...ts), d = Math.max(...ts);
       if (b - a < 4 && d - c > 6) walls.push({ s: (a + b) / 2, t0: c, t1: d });
+      else if (d - c < 4 && b - a > 6) rules.push({ t: (c + d) / 2, s0: a, s1: b });
     }
     for (const r of bucket) { if (r.u !== u) { // repère commun au groupe d'angle
       for (const g of r.glyphs) { g.s = g.x * u[0] + g.y * u[1]; g.t = g.x * n[0] + g.y * n[1]; }
@@ -183,32 +194,35 @@ export function buildLayout(it, geom) {
     for (const row of rows) { const ls = linesOfRow(row.runs, walls); for (const l of ls) { l.row = row; lines.push(l); } }
     for (const L of lines) L.em = Math.max(...L.runs.map((r) => r.em));
 
-    // Exposants et indices : rattachés à la ligne voisine plus grande
+    // Exposants et indices : rattachés à la ligne voisine plus grande, suite par suite
     const byT = lines.slice().sort((a, b) => b.t - a.t);
     for (const S of byT) {
-      const len = S.runs.reduce((k, r) => k + r.glyphs.length, 0);
-      if (len > 12 || S.runs.every((r) => r.blank)) continue;
-      let host = null, bd = 1e9;
-      for (const L of byT) {
-        if (L === S || L.gone || S.em > 0.84 * L.em) continue;
-        const dt = S.t - L.t;
-        if (dt > 0.75 * L.em || dt < -0.4 * L.em || Math.abs(dt) < 0.04 * L.em) continue;
-        if (S.s0 < L.s0 - 0.1 * L.em && S.s1 < L.s0 - 0.3 * L.em) continue;
-        if (S.s0 > L.s1 + 0.3 * L.em) continue;
-        const mid = (S.s0 + S.s1) / 2;
-        const over = L.runs.some((r) => r.glyphs.some((g) => g.g.uni !== ' ' && mid > g.s + 0.05 * L.em && mid < g.s + g.adv - 0.05 * L.em));
-        if (over) continue;
-        const dist = Math.min(Math.abs(S.s0 - L.s1), Math.abs(S.s0 - L.s0));
-        if (dist < bd) { bd = dist; host = L; }
+      for (const r of S.runs.slice()) {
+        if (r.blank || r.glyphs.length > 12) continue;
+        let host = null, bd = 1e9;
+        for (const L of byT) {
+          if (L === S || L.gone || r.em > 0.84 * L.em) continue;
+          const dt = r.t - L.t;
+          if (dt > 0.75 * L.em || dt < -0.4 * L.em || Math.abs(dt) < 0.04 * L.em) continue;
+          if (r.v1 < L.s0 - 0.3 * L.em || r.s0 > L.s1 + 0.3 * L.em) continue;
+          const mid = (r.s0 + r.v1) / 2;
+          if (L.runs.some((q) => q.glyphs.some((g) => g.g.uni !== ' ' && mid > g.s + 0.05 * L.em && mid < g.s + g.adv - 0.05 * L.em))) continue;
+          const dist = Math.min(Math.abs(r.s0 - L.s1), Math.abs(r.v1 - L.s0));
+          if (dist < bd) { bd = dist; host = L; }
+        }
+        if (!host) continue;
+        host.runs.push(r); host.s0 = Math.min(host.s0, r.s0); host.s1 = Math.max(host.s1, r.s1); host.v1 = Math.max(host.v1, r.v1); host.merged = true;
+        S.runs.splice(S.runs.indexOf(r), 1);
       }
-      if (host) { for (const r of S.runs) host.runs.push(r); host.s0 = Math.min(host.s0, S.s0); host.s1 = Math.max(host.s1, S.s1); host.v1 = Math.max(host.v1, S.v1); S.gone = true; host.merged = true; }
+      if (!S.runs.some((r) => !r.blank)) S.gone = true;
     }
     lines = lines.filter((l) => !l.gone);
     for (const L of lines) {
       if (!L.merged || L.gone) continue;
-      for (const M of lines) if (M !== L && !M.gone && M.row === L.row && M.s0 >= L.s1 - 0.35 * L.em && M.s0 - L.s1 < 0.6 * L.em && M.em < 1.6 * L.em) { L.runs.push(...M.runs); L.s1 = Math.max(L.s1, M.s1); L.v1 = Math.max(L.v1, M.v1); M.gone = true; }
+      for (const M of lines) if (M !== L && !M.gone && M.row === L.row && M.s0 >= L.s1 - 0.7 * L.em && M.s1 > L.s1 && M.s0 - L.s1 < 0.6 * L.em && M.em < 1.6 * L.em) { L.runs.push(...M.runs); L.s1 = Math.max(L.s1, M.s1); L.v1 = Math.max(L.v1, M.v1); M.gone = true; }
     }
     lines = lines.filter((l) => !l.gone && l.runs.some((r) => !r.blank));
+    for (const l of lines) l.rules = rules;
     all.push(...lines.filter(finishLine));
   }
   all.forEach((l, i) => { l.id = i; });
@@ -219,50 +233,76 @@ export function buildLayout(it, geom) {
   for (const l of all) { if (!groups.has(l.key)) groups.set(l.key, []); groups.get(l.key).push(l); }
   for (const ls of groups.values()) {
     ls.sort((a, b) => b.t - a.t || a.s0 - b.s0);
+    const pairs = [];
     for (let i = 0; i < ls.length; i++) {
       const B = ls[i];
-      let best = null, bd = 1e9;
       for (let j = i - 1; j >= 0; j--) {
         const A = ls[j], d = A.t - B.t, em = Math.max(A.em, B.em);
-        if (d > 2.4 * em) { if (d > 60 + 2.4 * em) break; continue; }
-        if (A.next || d < 0.75 * Math.min(A.em, B.em)) continue;
+        if (d > 2.4 * em) { if (d > 80 + 2.4 * em) break; continue; }
+        if (d < 0.75 * Math.min(A.em, B.em)) continue;
         const r = A.em / B.em; if (r > 1.16 || r < 0.86) continue;
         const ov = Math.min(A.s1, B.s1) - Math.max(A.s0, B.s0);
         if (ov < 0.3 * Math.min(A.s1 - A.s0, B.s1 - B.s0)) continue;
-        if (A.prev) { const p = A.prev.t - A.t; if (Math.abs(p - d) > 0.22 * em) continue; }
         const dl = Math.abs(A.s0 - B.s0), dr = Math.abs(A.s1 - B.s1), dc = Math.abs(A.s0 + A.s1 - B.s0 - B.s1) / 2;
-        const ok = dl < 0.35 * em || dr < 0.35 * em || dc < 0.5 * em || (!A.prev && dl < 6 * em && ov > 0.5 * (B.s1 - B.s0));
-        if (!ok) continue;
-        if (d < bd) { bd = d; best = A; }
+        const mk = markerEnd(A), hang = mk !== null && Math.abs(B.s0 - mk) < 0.4 * em;
+        const edge = dl < 0.35 * em || dr < 0.35 * em || dc < 0.5 * em;
+        const indent = dl < 6 * em && ov > 0.5 * (B.s1 - B.s0);
+        if (!edge && !hang && !indent) continue;
+        // Un filet entre les deux lignes (bordure de tableau, séparateur) coupe le bloc
+        if (A.rules.some((q) => q.t < A.t - 0.36 * A.em && q.t > B.t + 0.8 * B.em && Math.min(q.s1, A.s1, B.s1) - Math.max(q.s0, A.s0, B.s0) > 0)) continue;
+        pairs.push({ A, B, d, em, edge, hang });
       }
-      if (best) { best.next = B; B.prev = best; }
+    }
+    pairs.sort((x, y) => x.d / x.em - y.d / y.em);
+    for (const { A, B, d, em, edge, hang } of pairs) {
+      if (A.next || B.prev) continue;
+      if (A.prev && Math.abs(A.prev.t - A.t - d) > 0.22 * em) continue;
+      if (B.next && Math.abs(B.t - B.next.t - d) > 0.22 * em) continue;
+      if (!edge && !hang && A.prev) continue;
+      A.next = B; B.prev = A; A.hang = hang && !edge;
     }
   }
   for (const l of all) if (!l.prev) { const b = { lines: [] }; for (let x = l; x; x = x.next) { x.block = b; b.lines.push(x); } blocks.push(b); }
 
+  // Marges droites des colonnes justifiées, pour reconnaître aussi leurs paragraphes de deux lignes
+  const spaceOf = (l) => med(l.chars.map((c, i) => (c.ch === ' ' && i && i + 1 < l.chars.length && l.chars[i + 1].g ? l.chars[i + 1].g.s - (c.g ? c.g.s : c.after.s + c.after.adv) : null)).filter((v) => v !== null));
+  const isFull = (l, R, W) => l.s1 > R - 0.7 && l.s1 - l.s0 > Math.max(8 * l.em, 0.6 * W) && (l.text.match(/ /g) || []).length >= 2;
   const units = [];
   for (const b of blocks) {
     const L = b.lines, R = Math.max(...L.map((l) => l.s1)), left = Math.min(...L.map((l) => l.s0)), W = R - left;
     const same = (f) => { let best = 0; for (const l of L) best = Math.max(best, L.filter((x) => Math.abs(f(x) - f(l)) < 0.6).length); return best; };
     const nr = same((l) => l.s1), nl = same((l) => l.s0), nc = same((l) => (l.s0 + l.s1) / 2);
-    const justified = L.length >= 3 && nr >= Math.max(2, Math.floor((L.length - 1) * 0.6)) && nl >= 2;
+    const full = L.filter((l) => isFull(l, R, W)).length;
+    let justified = L.length >= 3 && full >= Math.max(2, Math.floor((L.length - 1) * 0.6)) && nl >= 2;
+    if (!justified && L.length === 2 && isFull(L[0], R, W) && L[1].s1 < R + 0.7 && Math.abs(L[0].s0 - L[1].s0) < 3 * L[0].em) {
+      // Deux lignes : espaces de la première étirées, ou même marge droite que d'autres lignes pleines
+      const a = spaceOf(L[0]), z = spaceOf(L[1]);
+      const mates = groups.get(L[0].key).filter((o) => o.block !== b && Math.abs(o.s1 - L[0].s1) < 0.7 && Math.abs(o.s0 - left) < 0.5 * L[0].em && isFull(o, R, W)).length;
+      justified = mates >= 2 || (z > 0 && Math.abs(a - z) > 0.035 * L[0].em && L[1].text.includes(' '));
+    }
     b.align = L.length < 2 ? null : justified ? 'justify' : nl >= Math.max(nr, nc) ? 'left' : nc > nr ? 'center' : nr >= 2 ? 'right' : 'left';
     if (b.align === 'left' && L.length === 2 && Math.abs(L[0].s0 - L[1].s0) > 0.35 * L[0].em) {
       if (Math.abs(L[0].s0 + L[0].s1 - L[1].s0 - L[1].s1) / 2 < 0.4 * L[0].em) b.align = 'center';
       else if (Math.abs(L[0].s1 - L[1].s1) < 0.3) b.align = 'right';
     }
+    // Marge droite réelle de la colonne, vue sur les autres lignes de même bord gauche
+    let Rcol = R;
+    if (L.length > 1) for (const o of groups.get(L[0].key)) if (Math.abs(o.s0 - left) < 0.5 * L[0].em && o.em > 0.7 * L[0].em && o.em < 1.4 * L[0].em && o.s1 > Rcol) Rcol = o.s1;
     for (let i = 0; i + 1 < L.length; i++) {
       const A = L[i], B = L[i + 1];
       const w = firstWordWidth(B), sp = (A.chars[A.chars.length - 1].g.show.font.spaceWidth || 0.26) * A.em * 0.9;
       const hyph = /[a-zà-ÿ]-$/i.test(A.text) && /^[a-zà-ÿ]/.test(B.text);
       let soft = false;
-      const width = A.s1 - A.s0;
-      if (hyph) soft = true;
+      const width = A.s1 - A.s0, airy = A.t - B.t > 1.8 * A.em;
+      if (airy && A.text.length < 55) soft = false; // cellules de tableau, formulaires
+      else if (hyph) soft = true;
+      else if (!/ /.test(A.text) && !justified) soft = false; // adresse web, mot isolé
       else if (BULLET.test(B.text)) soft = false;
       else if (b.align !== 'center' && b.align !== 'right' && A.s1 + sp + w <= R + 0.01 * W) soft = false;
       else if (/^[a-zà-ÿœæ(«,;]/.test(B.text) && !/^[a-z][.)]\s/.test(B.text)) soft = true;
       else if (/[,;(«]$|[\wà-ÿ]['\u2019]$/.test(A.text)) soft = true;
-      else if (justified && A.s1 > R - 0.6) soft = true;
+      else if (justified && A.s1 > R - 0.7) soft = true;
+      else if (b.align !== 'center' && b.align !== 'right' && A.s1 + sp + w <= Rcol) soft = false;
       else if (A.text.length >= 42 && width > 0.8 * W) soft = true;
       A.soft = soft; A.hyph = hyph;
     }
@@ -297,17 +337,20 @@ function dominant(lines) {
 }
 
 function columnAlign(l, all, geom) {
-  let r = 0, c = 0, le = 0;
+  let r = 0, c = 0, le = 0, onlyLeft = 0, anyRight = 0;
+  const numeric = /\d/.test(l.text) && !/[a-zà-ÿ]{3}/i.test(l.text);
   const w = l.s1 - l.s0, cen = (l.s0 + l.s1) / 2;
   for (const o of all) {
     if (o === l || o.key !== l.key) continue;
     if (Math.abs(o.t - l.t) > 14 * l.em || Math.abs(o.t - l.t) < 0.5 * l.em) continue;
     const dl = Math.abs(o.s0 - l.s0), dr = Math.abs(o.s1 - l.s1), dc = Math.abs((o.s0 + o.s1) / 2 - cen);
+    if (dr < 0.8) anyRight++; else if (dl < 0.8) onlyLeft++;
     if (dl < 0.8) le++;
     else if (dr < 0.8 && dl > 0.25 * l.em) r++;
     else if (dc < 0.8 && dl > 0.4 * l.em) c++;
   }
   if (r >= 2 && r > le) return 'right';
+  if (numeric && anyRight >= 1 && !onlyLeft) return 'right';
   if (c >= 2 && c > le) return 'center';
   if (l.key === '0' && geom.rot === 0) {
     const pc = (geom.box[0] + geom.box[2]) / 2, pw = geom.box[2] - geom.box[0];

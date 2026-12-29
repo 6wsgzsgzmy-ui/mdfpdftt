@@ -1,0 +1,68 @@
+// Affichage des pages avec PDFium (WebAssembly) : le même rendu sur tous les appareils.
+import { init } from '@embedpdf/pdfium';
+
+export const ERR = { 1: 'inconnu', 2: 'fichier', 3: 'format', 4: 'motdepasse', 5: 'securite', 6: 'page' };
+
+export class Pdfium {
+  static async create(wasmBinary) {
+    const m = await init({ wasmBinary });
+    m.PDFiumExt_Init();
+    return new Pdfium(m);
+  }
+  constructor(m) { this.m = m; this.x = m.pdfium; this.malloc = this.x.wasmExports.malloc; this.free = this.x.wasmExports.free; }
+
+  /** Ouvre un document ; lève une erreur { code } si le fichier est illisible ou protégé. */
+  open(bytes, password = '') {
+    const p = this.malloc(bytes.length);
+    if (!p) throw Object.assign(new Error('mémoire'), { code: 'memoire' });
+    this.x.HEAPU8.set(bytes, p);
+    const d = this.m.FPDF_LoadMemDocument(p, bytes.length, password);
+    if (!d) { const e = this.m.FPDF_GetLastError(); this.free(p); throw Object.assign(new Error('PDFium ' + e), { code: ERR[e] || 'inconnu' }); }
+    return { d, p, pages: this.m.FPDF_GetPageCount(d), cur: null };
+  }
+  close(doc) { if (!doc || !doc.d) return; if (doc.cur) this.m.FPDF_ClosePage(doc.cur.h); this.m.FPDF_CloseDocument(doc.d); this.free(doc.p); doc.d = 0; doc.cur = null; }
+
+  security(doc) {
+    const enc = this.m.EPDF_IsEncrypted(doc.d);
+    const perm = this.m.FPDF_GetDocUserPermissions(doc.d) >>> 0, owner = enc && this.m.EPDF_IsOwnerUnlocked(doc.d);
+    return { encrypted: !!enc, canEdit: !enc || !!owner || !!(perm & 8), canAssemble: !enc || !!owner || !!(perm & 8) || !!(perm & 1024) };
+  }
+
+  page(doc, i) {
+    if (doc.cur && doc.cur.i === i) return doc.cur.h;
+    if (doc.cur) this.m.FPDF_ClosePage(doc.cur.h);
+    const h = this.m.FPDF_LoadPage(doc.d, i);
+    doc.cur = h ? { i, h } : null;
+    return h;
+  }
+  size(doc, i) { const h = this.page(doc, i); return h ? [this.m.FPDF_GetPageWidthF(h), this.m.FPDF_GetPageHeightF(h)] : [612, 792]; }
+
+  /** Dessine la zone (x, y, w, h) en pixels de la page affichée à l'échelle `scale`. Renvoie du RVBA. */
+  render(doc, i, scale, x, y, w, h) {
+    const pg = this.page(doc, i);
+    if (!pg) return null;
+    const [pw, ph] = [this.m.FPDF_GetPageWidthF(pg), this.m.FPDF_GetPageHeightF(pg)];
+    const W = Math.max(1, Math.round(pw * scale)), H = Math.max(1, Math.round(ph * scale));
+    if (w === undefined) { x = 0; y = 0; w = W; h = H; }
+    const ptr = this.malloc(w * h * 4);
+    if (!ptr) throw Object.assign(new Error('mémoire'), { code: 'memoire' });
+    const bmp = this.m.FPDFBitmap_CreateEx(w, h, 4, ptr, w * 4);
+    this.m.FPDFBitmap_FillRect(bmp, 0, 0, w, h, 0xffffffff);
+    this.m.FPDF_RenderPageBitmap(bmp, pg, -x, -y, W, H, 0, 0x01 | 0x10);
+    const out = new Uint8ClampedArray(this.x.HEAPU8.buffer, ptr, w * h * 4).slice();
+    this.m.FPDFBitmap_Destroy(bmp); this.free(ptr);
+    return { data: out, w, h };
+  }
+
+  /** Réécrit le document (sans chiffrement) : sert à ouvrir un PDF protégé dont on a le mot de passe, ou à réparer un fichier abîmé. */
+  rewrite(doc) {
+    this.m.EPDF_RemoveEncryption(doc.d);
+    const w = this.m.PDFiumExt_OpenFileWriter();
+    this.m.FPDF_SaveWithVersion(doc.d, w, 3, 17);
+    const n = this.m.PDFiumExt_GetFileWriterSize(w), p = this.malloc(n);
+    this.m.PDFiumExt_GetFileWriterData(w, p, n);
+    const out = this.x.HEAPU8.slice(p, p + n);
+    this.free(p); this.m.PDFiumExt_CloseFileWriter(w);
+    return out;
+  }
+}

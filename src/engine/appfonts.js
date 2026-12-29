@@ -22,11 +22,38 @@ const RULES = [
 ];
 export const FAMILY = new Map(FAMILIES.map((f) => [f.key, f]));
 
-export function matchFamily(font) {
+function byName(font) {
   const n = (font.baseName || '').toLowerCase().replace(/[^a-z0-9]/g, '');
   for (const [k, re] of RULES) if (re.test(n)) return k;
-  if (font.mono) return 'cousine';
-  return font.serif ? 'tinos' : 'arimo';
+  return null;
+}
+/** Famille fournie la plus proche, d'après le nom de la police et ses indicateurs. */
+export function matchFamily(font) {
+  return byName(font) || (font.mono ? 'cousine' : font.serif ? 'tinos' : 'arimo');
+}
+
+/** Famille et graisse les plus proches. Quand le nom ne dit rien, on compare les largeurs des lettres. */
+export async function similarFace(font, store) {
+  if (font.near) return font.near;
+  const k = byName(font);
+  if (k) return (font.near = { key: k, bold: font.bold });
+  const def = { key: matchFamily(font), bold: font.bold };
+  const sample = [];
+  for (const ch of 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789éèàç') { const g = font.encode(ch); if (g && font.used.has(g.code)) sample.push([ch, g.w]); }
+  if (sample.length < 6) return def;
+  // L'échelle des polices Type 3 est libre : on compare des proportions
+  const free = font.subtype === 'Type3'; let best = null;
+  const mean = (l) => l.reduce((a, b) => a + b, 0) / l.length;
+  for (const f of FAMILIES) {
+    if (f.hidden || !f.faces.R) continue;
+    for (const code of ['R', 'B']) {
+      let face; try { face = await store.get(f.key + '-' + code); } catch { continue; }
+      const p = sample.map(([ch, w]) => [w, (face.encode(ch) || { w: 0.5 }).w]), r = free ? mean(p.map((x) => x[1])) / (mean(p.map((x) => x[0])) || 1) : 1;
+      const e = Math.sqrt(mean(p.map(([a, b]) => (a * r - b) ** 2)));
+      if (!best || e < best.e) best = { key: f.key, bold: code === 'B', e };
+    }
+  }
+  return (font.near = best && best.e < 0.045 ? { key: best.key, bold: best.bold } : def);
 }
 export function faceId(key, bold, italic) {
   const f = FAMILY.get(key) || FAMILY.get('arimo');
