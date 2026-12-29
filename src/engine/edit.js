@@ -1,0 +1,898 @@
+// Modification d'une page : réécrit uniquement les opérateurs concernés, le reste du flux
+// est conservé à l'octet près. Le texte supprimé est réellement retiré du fichier.
+import { Dict, Name } from './lexer.js';
+import { FAMILY, faceId, matchFamily } from './appfonts.js';
+import { bboxOf } from './interpret.js';
+import { rgbOf } from './color.js';
+import {
+  IDENT, N, PDFArray, PDFDict, PDFName, PDFNumber, PDFRawStream, PDFRef, apply, concat, deref, fmt, fmtM, get, invert, latin1, mul, nameOf, numsOf, pdfName,
+} from './obj.js';
+
+const med = (a) => { const s = a.slice().sort((x, y) => x - y); return s.length ? s[s.length >> 1] : 0; };
+const hex = (b) => { let s = ''; for (const x of b) s += x.toString(16).padStart(2, '0'); return s; };
+
+/* ------------------------------------------------------------------ */
+/* Assemblage d'une page modifiée                                      */
+/* ------------------------------------------------------------------ */
+export class PageEdit {
+  constructor(doc, page, it) {
+    this.doc = doc; this.ctx = doc.ctx; this.page = page; this.it = it;
+    this.patches = new Map(); this.resd = new Map(); this.tails = new Map(); this.done = new Set(); this.out = null;
+    this.dropped = new Map();
+  }
+
+  patch(c, start, end, data) {
+    let l = this.patches.get(c); if (!l) this.patches.set(c, (l = []));
+    l.push({ start, end, data, k: l.length });
+  }
+
+  tail(c, data) { this.tails.set(c, (this.tails.get(c) || '') + data); }
+
+  sub(c, kind) {
+    let r = this.resd.get(c);
+    if (!r) { r = { dict: c.res ? c.res.clone() : this.ctx.obj({}), subs: {} }; this.resd.set(c, r); }
+    if (!r.subs[kind]) {
+      const cur = get(this.ctx, r.dict, kind);
+      r.subs[kind] = cur instanceof PDFDict ? cur.clone() : this.ctx.obj({});
+      r.dict.set(N(kind), r.subs[kind]);
+    }
+    return r.subs[kind];
+  }
+
+  /** Nom de ressource pour `ref` dans le contexte c (créé si besoin). */
+  name(c, kind, ref, hint) {
+    const r = this.resd.get(c);
+    const cur = r && r.subs[kind] ? r.subs[kind] : get(this.ctx, c.res, kind);
+    if (cur instanceof PDFDict) for (const [k, v] of cur.entries()) if (v === ref) return nameOf(k);
+    const s = this.sub(c, kind);
+    let i = 0, n; do { n = hint + i++; } while (s.get(N(n)));
+    s.set(N(n), ref);
+    return n;
+  }
+
+  fontName(c, st) {
+    if (st.app) return this.name(c, 'Font', this.doc.faceRef(st.app), 'MDF');
+    if (st.ctx === c) return st.name;
+    let ref = st.pdf.ref;
+    if (!ref) { ref = st.pdf.sharedRef || (st.pdf.sharedRef = this.ctx.register(st.pdf.dict)); }
+    return this.name(c, 'Font', ref, 'MDFd');
+  }
+
+  /** Retire des glyphes de leurs opérateurs, sans déplacer ceux qui restent. */
+  removeGlyphs(set) {
+    const shows = new Map();
+    for (const g of set) { const s = g.show; if (!shows.has(s)) shows.set(s, new Set()); shows.get(s).add(g); }
+    for (const [sh, gs] of shows) {
+      this.patch(sh.ctx, sh.start, sh.end, rewriteShow(sh, gs));
+      for (const m of sh.marks || []) if (m.actual) this.stripActualText(m);
+    }
+  }
+
+  // Un /ActualText laisserait l'ancien texte dans le fichier (copie, recherche).
+  stripActualText(m) {
+    if (this.done.has(m)) return;
+    this.done.add(m);
+    let mcid = null;
+    if (m.prop instanceof Dict) mcid = m.prop.get('MCID');
+    else if (m.prop instanceof Name) { const d = get(this.ctx, get(this.ctx, m.ctx.res, 'Properties'), m.prop.n); const v = get(this.ctx, d, 'MCID'); if (v instanceof PDFNumber) mcid = v.asNumber(); }
+    this.patch(m.ctx, m.start, m.end, `${pdfName(m.tag)} <<${typeof mcid === 'number' ? `/MCID ${mcid}` : ''}>> BDC`);
+  }
+
+  removeThin(t) {
+    if (this.done.has(t)) return;
+    this.done.add(t); this.patch(t.ctx, t.start, t.end, '');
+  }
+
+  /** Meilleur endroit pour dessiner près de `anchor` sans être rogné par un détourage. */
+  target(anchor, bbox, em = 10) {
+    const m = 0.3 * em + 0.5;
+    const fits = (g) => !g.clip || (bbox[0] >= g.clip[0] - m && bbox[1] >= g.clip[1] - m && bbox[2] <= g.clip[2] + m && bbox[3] <= g.clip[3] + m);
+    let c = anchor.ctx, bt = anchor.bt, level = anchor.level;
+    if (bt && bt.etEnd != null && fits(bt.after) && invert(bt.after.ctm)) return { c, pos: bt.etEnd, gs: bt.after };
+    if (!bt && anchor.end != null && fits(anchor.gs) && invert(anchor.gs.ctm)) return { c, pos: anchor.end, gs: anchor.gs };
+    for (;;) {
+      for (let l = level; l && l.parent; l = l.parent) {
+        if (l.close == null) break;
+        if (fits(l.saved) && invert(l.saved.ctm)) return { c, pos: l.close, gs: l.saved };
+      }
+      if (!c.parent) return { c, pos: null, gs: { ctm: IDENT, clip: null, ca: 1 } };
+      if (fits(c.gs0)) return { c, pos: null, gs: c.gs0 };
+      if (fits(c.doGs) && invert(c.doGs.ctm)) return { c: c.parent, pos: c.doEnd, gs: c.doGs };
+      level = c.doLevel; c = c.parent;
+    }
+  }
+
+  put(t, data) { if (t.pos == null) this.tail(t.c, data + '\n'); else this.patch(t.c, t.pos, t.pos, '\n' + data + '\n'); }
+
+  build(c) {
+    const tail = this.tails.get(c);
+    let pre = '', post = '';
+    if (tail) {
+      if (c.openText) post += '\nET';
+      for (let i = 0; i < c.openMarks; i++) post += '\nEMC';
+      for (let i = 0; i < c.unclosed; i++) post += '\nQ';
+      if (c.dirty || c.underflow.length || c.unclosed) { pre = 'q\n'; post += '\nQ'; for (const [a, b] of c.underflow) this.patch(c, a, b, ''); }
+      post += '\n' + tail;
+    }
+    const ps = (this.patches.get(c) || []).slice().sort((a, b) => a.start - b.start || a.end - b.end || a.k - b.k);
+    const parts = [latin1(pre)];
+    let p = 0;
+    for (const x of ps) {
+      if (x.start < p && x.end > x.start) continue; // chevauchement : déjà réécrit
+      if (x.start > p) { parts.push(c.bytes.subarray(p, x.start)); p = x.start; }
+      parts.push(typeof x.data === 'string' ? latin1(x.data) : x.data);
+      if (x.end > p) p = x.end;
+    }
+    parts.push(c.bytes.subarray(p), latin1(post));
+    return concat(parts);
+  }
+
+  /** Retire des ressources une image qui n'est plus dessinée, pour qu'elle disparaisse du fichier. */
+  dropXObject(c, name) { if (!this.dropped.has(c)) this.dropped.set(c, new Set()); this.dropped.get(c).add(name); }
+
+  finish() {
+    const { ctx } = this;
+    const set = new Set([...this.patches.keys(), ...this.resd.keys(), ...this.tails.keys()]);
+    for (const c of [...set]) for (let p = c.parent; p; p = p.parent) set.add(p);
+    const page = this.out || this.page.clone();
+    for (const c of [...set].sort((a, b) => b.depth - a.depth)) {
+      const bytes = this.build(c);
+      for (const n of this.dropped.get(c) || []) {
+        const used = this.it.images.some((i) => i.ctx.res === c.res && i.name === n && !this.done.has(i)) || this.it.ctxs.some((x) => x.res === c.res && x !== c && x.inheritsRes);
+        if (!used) this.sub(c, 'XObject').delete(N(n));
+      }
+      const res = this.resd.get(c);
+      const resRef = res ? ctx.register(res.dict) : null;
+      if (!c.parent) {
+        page.set(N('Contents'), ctx.register(ctx.flateStream(bytes, {})));
+        if (resRef) page.set(N('Resources'), resRef);
+      } else {
+        const st = ctx.flateStream(bytes, {});
+        const d = c.stream.dict.clone();
+        for (const k of ['Length', 'Filter', 'DecodeParms', 'DL']) d.delete(N(k));
+        for (const [k, v] of st.dict.entries()) d.set(k, v);
+        if (resRef) d.set(N('Resources'), resRef);
+        const ref = ctx.register(PDFRawStream.of(d, st.contents));
+        this.patch(c.parent, c.doStart, c.doEnd, `${pdfName(this.name(c.parent, 'XObject', ref, 'MDFx'))} Do`);
+        // Forme d'origine : à retirer des ressources si plus rien ne la dessine
+        const still = this.it.ctxs.some((x) => x !== c && x.parent && x.parent.res === c.parent.res && x.name === c.name && !set.has(x));
+        if (!still && c.name) this.sub(c.parent, 'XObject').delete(N(c.name));
+      }
+    }
+    return page;
+  }
+}
+
+function rewriteShow(sh, gone) {
+  const pre = sh.op === "'" ? 'T* ' : sh.op === '"' ? `${fmt(sh.extra[0])} Tw ${fmt(sh.extra[1])} Tc T* ` : '';
+  const out = []; let run = [], adj = 0, any = false;
+  const flush = () => { if (run.length) { out.push('<' + hex(run) + '>'); run = []; } };
+  for (const it of sh.items) {
+    if (typeof it === 'number') { adj += it; continue; }
+    if (gone.has(it)) { adj -= it.g.w * 1000 + ((sh.Tc + (it.g.space ? sh.Tw : 0)) * 1000) / sh.size; continue; }
+    if (Math.abs(adj) > 1e-4) { flush(); out.push(fmt(adj, 3)); }
+    adj = 0; any = true;
+    run.push(...sh.font.bytesOf(it.g));
+  }
+  flush();
+  if (sh.dependent && Math.abs(adj) > 1e-4) out.push(fmt(adj, 3));
+  if (!any && !sh.dependent) return pre.trim();
+  return out.length ? pre + '[' + out.join(' ') + '] TJ' : pre.trim();
+}
+
+/* ------------------------------------------------------------------ */
+/* Styles                                                              */
+/* ------------------------------------------------------------------ */
+const styleCache = new WeakMap();
+function styleOf(sh) {
+  let s = styleCache.get(sh);
+  if (!s) {
+    const [a, b, c, d] = sh.lin, l = Math.hypot(a, b) || 1, det = a * d - b * c;
+    const u = [a / l, b / l], sg = det < 0 ? -1 : 1, n = [-u[1] * sg, u[0] * sg];
+    s = {
+      pdf: sh.font, name: sh.fontName, ctx: sh.ctx, size: sh.size, Tz: sh.Tz, lin: sh.lin, ux: l, ny: Math.abs(c * n[0] + d * n[1]) || 1,
+      fill: sh.fill, stroke: sh.stroke, Tr: sh.Tr, lw: sh.lw, ca: sh.ca, caGs: sh.caGs, Tc: sh.Tc,
+      bold: sh.font.bold, italic: sh.font.italic,
+    };
+    s.em = s.size * s.ny * sh.font.emScale;
+    styleCache.set(sh, s);
+  }
+  return s;
+}
+
+function colorOps(col, st, c, stroke) {
+  if (col) return `${rgbOf(col).map((v) => fmt(v, 4)).join(' ')} ${stroke ? 'RG' : 'rg'}`;
+  const f = stroke ? st.stroke : st.fill;
+  if (f.device && !stroke) return f.ops;
+  if (f.ctx === c) return f.ops;
+  if (stroke && f.device && f.ctx) return f.ops;
+  return `${(f.rgb || [0, 0, 0]).map((v) => fmt(v, 4)).join(' ')} ${stroke ? 'RG' : 'rg'}`;
+}
+
+/** Opérateurs dessinant des segments de glyphes positionnés en coordonnées de page. */
+function emitSegments(edit, t, segs, u, n) {
+  const inv = invert(t.gs.ctm);
+  let s = 'q\nBT\n0 Tc 0 Tw 0 Ts\n', last = null, lastCol = null, lastFont = null;
+  for (const sg of segs) {
+    const st = sg.st;
+    if (st !== last) {
+      const f = `${pdfName(edit.fontName(t.c, st))} ${fmt(st.size)} Tf ${fmt(st.Tz * 100, 3)} Tz ${st.Tr === 3 || st.Tr === 7 || st.Tr > 3 ? 0 : st.Tr} Tr`;
+      if (f !== lastFont) { s += f + '\n'; lastFont = f; }
+      let col = colorOps(st.color, st, t.c, false);
+      if (st.Tr === 1 || st.Tr === 2) col += ' ' + colorOps(st.color, st, t.c, true) + ` ${fmt(st.lw)} w`;
+      if (col !== lastCol) { s += col + '\n'; lastCol = col; }
+      if (st.ca !== undefined && Math.abs(st.ca - (t.gs.ca ?? 1)) > 1e-3) {
+        const g = st.ctx === t.c && st.caGs ? st.caGs : edit.name(t.c, 'ExtGState', edit.ctx.register(edit.ctx.obj({ Type: 'ExtGState', ca: st.ca })), 'MDFg');
+        s += `${pdfName(g)} gs\n`;
+      }
+      last = st;
+    }
+    const g0 = sg.glyphs[0];
+    const P = (x) => [x.s * u[0] + x.t * n[0], x.s * u[1] + x.t * n[1]];
+    const [x, y] = P(g0);
+    s += fmtM(mul([...st.lin, x, y], inv)) + ' Tm [';
+    const unit = (st.ux * st.Tz * st.size) / 1000;
+    let pos = g0.s, run = [];
+    for (const g of sg.glyphs) {
+      const N1 = -(g.s - pos) / unit;
+      if (Math.abs(N1) >= 0.4) { const w = Math.round(N1 * 10) / 10; if (run.length) s += '<' + hex(run) + '>'; run = []; s += fmt(w, 1); pos -= w * unit; }
+      run.push(...g.bytes); pos += g.w;
+    }
+    s += (run.length ? '<' + hex(run) + '>' : '') + '] TJ\n';
+  }
+  return s + 'ET\nQ';
+}
+
+/* ------------------------------------------------------------------ */
+/* Correspondance ancien texte / nouveau texte                         */
+/* ------------------------------------------------------------------ */
+const norm = (c) => (c === '\u00a0' || c === '\u202f' ? ' ' : c);
+export function alignText(a, b) {
+  const map = new Int32Array(b.length).fill(-1);
+  let p = 0; while (p < a.length && p < b.length && norm(a[p]) === norm(b[p])) { map[p] = p; p++; }
+  let ea = a.length, eb = b.length;
+  while (ea > p && eb > p && norm(a[ea - 1]) === norm(b[eb - 1])) { ea--; eb--; map[eb] = ea; }
+  const n = ea - p, m = eb - p;
+  if (n && m && n * m <= 6_000_000) {
+    const W = m + 1, T = new Uint16Array((n + 1) * W);
+    for (let i = n - 1; i >= 0; i--) for (let j = m - 1; j >= 0; j--) T[i * W + j] = norm(a[p + i]) === norm(b[p + j]) ? T[(i + 1) * W + j + 1] + 1 : Math.max(T[(i + 1) * W + j], T[i * W + j + 1]);
+    let i = 0, j = 0;
+    while (i < n && j < m) {
+      if (norm(a[p + i]) === norm(b[p + j])) { map[p + j] = p + i; i++; j++; } else if (T[(i + 1) * W + j] >= T[i * W + j + 1]) i++; else j++;
+    }
+  }
+  return { map, prefix: p, suffix: b.length - eb };
+}
+
+/* ------------------------------------------------------------------ */
+/* Modifier un texte existant                                          */
+/* ------------------------------------------------------------------ */
+function decorations(it, L) {
+  if (L.deco) return L.deco;
+  const { u, n } = L, out = [];
+  for (const th of it.thin) {
+    const ss = th.pts.map((p) => p[0] * u[0] + p[1] * u[1]), ts = th.pts.map((p) => p[0] * n[0] + p[1] * n[1]);
+    const a = Math.min(...ss), b = Math.max(...ss), c = Math.min(...ts), d = Math.max(...ts);
+    const sc = Math.sqrt(Math.abs(th.gs.ctm[0] * th.gs.ctm[3] - th.gs.ctm[1] * th.gs.ctm[2])) || 1;
+    const h = th.painted === 'fill' ? d - c : Math.max(0.35, th.gs.lw * sc) + (d - c);
+    if (h > 0.15 * L.em || b - a < 0.35 * L.em || b - a < 2 * h) continue;
+    const o = ((c + d) / 2 - L.t) / L.em;
+    if (!((o >= -0.34 && o <= -0.02) || (o >= 0.14 && o <= 0.44))) continue;
+    if (a < L.s0 - 0.4 * L.em || b > L.s1 + 0.45 * L.em) continue;
+    out.push({ thin: th, a, b, dt: (c + d) / 2 - L.t, h, paint: th.painted === 'fill' ? th.gs.fill : th.gs.stroke });
+  }
+  return (L.deco = out);
+}
+
+const poly = (pts) => pts.map(([x, y], i) => `${fmt(x, 3)} ${fmt(y, 3)} ${i ? 'l' : 'm'}`).join(' ') + ' h f';
+const bar = (inv, u, n, a, b, y, h, rgb) => `${rgb.map((v) => fmt(v)).join(' ')} rg ` + poly([[a, y - h / 2], [b, y - h / 2], [b, y + h / 2], [a, y + h / 2]].map(([s, t]) => apply(inv, s * u[0] + t * n[0], s * u[1] + t * n[1])));
+
+/** Redessine des lignes telles quelles, déplacées de (ds, dt) et/ou recolorées. */
+function relocate(edit, it, lines, { ds = 0, dt = 0, color = null } = {}) {
+  const { u, n } = lines[0], set = new Set(), segs = [], bars = [];
+  let anchor = null, box = null, top = null;
+  const memo = new Map();
+  const tint = (st) => { if (!color) return st; let r = memo.get(st); if (!r) memo.set(st, (r = { ...st, color })); return r; };
+  for (const L of lines) {
+    const runs = [...L.runs, ...L.shadows];
+    for (const r of runs) {
+      let seg = null;
+      for (const g of r.glyphs) {
+        set.add(g); if (!anchor || g.show.id > anchor.id) anchor = g.show;
+        const st = tint(styleOf(g.show)), t = g.t + dt;
+        if (!seg || seg.st !== st || Math.abs(seg.t - t) > 0.004 * st.em) { seg = { st, t, glyphs: [] }; segs.push(seg); }
+        seg.glyphs.push({ s: g.s + ds, t, bytes: g.show.font.bytesOf(g.g), w: g.nat });
+      }
+    }
+    for (const d of decorations(it, L)) { edit.removeThin(d.thin); bars.push([d.a + ds, d.b + ds, L.t + d.dt + dt, d.h, color ? rgbOf(color) : d.paint.rgb || [0, 0, 0]]); }
+    for (const [s, t] of [[L.s0 - 0.05 * L.em, L.t - 0.25 * L.em], [L.s1 + 0.05 * L.em, L.t + 0.85 * L.em]]) {
+      const x = (s + ds) * u[0] + (t + dt) * n[0], y = (s + ds) * u[1] + (t + dt) * n[1];
+      box = box ? [Math.min(box[0], x), Math.min(box[1], y), Math.max(box[2], x), Math.max(box[3], y)] : [x, y, x, y];
+    }
+    if (!top) { const g = L.chars[0].g; top = { x: (g.s + ds) * u[0] + (g.t + dt) * n[0], y: (g.s + ds) * u[1] + (g.t + dt) * n[1] }; }
+  }
+  edit.removeGlyphs(set);
+  const tg = edit.target(anchor, box, lines[0].em), inv = invert(tg.gs.ctm);
+  edit.put(tg, (bars.length ? 'q\n' + bars.map((b) => bar(inv, u, n, ...b)).join('\n') + '\nQ\n' : '') + emitSegments(edit, tg, segs.filter((x) => x.glyphs.length), u, n));
+  return top;
+}
+
+/** Le paragraphe a grandi de `grow` : décale le texte qui suit dans la colonne, tant qu'il le faut. */
+function pushDown(edit, model, lines, grow, extent) {
+  const { units, it, geom } = model, { u, n, key } = lines[0], mine = new Set(lines.map((l) => l.unit));
+  const last = lines[lines.length - 1], corners = [[geom.box[0], geom.box[1]], [geom.box[2], geom.box[1]], [geom.box[2], geom.box[3]], [geom.box[0], geom.box[3]]].map(([x, y]) => x * n[0] + y * n[1]);
+  const floor = Math.min(...corners) + 12;
+  const span = (U) => ({ a: Math.min(...U.lines.map((l) => l.s0)), b: Math.max(...U.lines.map((l) => l.s1)), top: U.lines[0].t, bot: U.lines[U.lines.length - 1].t, em: U.lines[0].em });
+  const rest = units.filter((U) => !mine.has(U) && U.lines[0].key === key).map((U) => ({ U, ...span(U) })).filter((x) => x.top < last.t - 0.3 * last.em).sort((x, y) => y.top - x.top);
+  const lead = Math.max(1.15 * last.em, grow > 0 && lines.length > 1 ? lines[0].t - lines[1].t : 0);
+  // Ce qui occupe déjà la place : { a, b, bot (ancien), shift }
+  const front = [{ a: extent.a, b: extent.b, bot: last.t, shift: grow, lead }], moves = [];
+  for (const x of rest) {
+    let need = 0;
+    for (const f of front) {
+      if (Math.min(f.b, x.b) - Math.max(f.a, x.a) < 0.1 * Math.min(f.b - f.a, x.b - x.a)) continue;
+      const gap = f.bot - x.top, keep = Math.min(gap, 1.35 * Math.max(f.lead, 1.1 * x.em));
+      need = Math.max(need, f.shift - (gap - keep));
+    }
+    if (need > 0.4) {
+      if (x.bot - need < floor) return { ok: false };
+      moves.push({ lines: x.U.lines, shift: need });
+      front.push({ a: x.a, b: x.b, bot: x.bot, shift: need, lead: 1.15 * x.em });
+    } else if (x.top < last.t - grow - 40 * last.em) break;
+  }
+  if (!moves.length) return { ok: last.t - grow > floor - 6 };
+  // Images et filets situés dans la zone décalée : on ne touche à rien, la mise en page est trop riche.
+  const lo = Math.min(...moves.map((m) => m.lines[m.lines.length - 1].t - m.shift)), hi = last.t - 0.3 * last.em, a = Math.min(...front.map((f) => f.a)), b = Math.max(...front.map((f) => f.b));
+  const hit = (pts) => { const ss = pts.map((p) => p[0] * u[0] + p[1] * u[1]), ts = pts.map((p) => p[0] * n[0] + p[1] * n[1]); return Math.max(...ss) > a && Math.min(...ss) < b && Math.max(...ts) < hi + 0.5 * last.em && Math.max(...ts) > lo && Math.max(...ts) - Math.min(...ts) < 0.9 * (Math.max(...corners) - Math.min(...corners)); };
+  const deco = new Set(); for (const m of moves) for (const L of m.lines) for (const d of decorations(it, L)) deco.add(d.thin);
+  for (const L of lines) for (const d of decorations(it, L)) deco.add(d.thin);
+  if (it.images.some((i) => !i.hidden && hit(i.quad)) || it.shapes.some((q) => hit(q)) || it.thin.some((t) => !deco.has(t) && hit(t.pts))) return { ok: false };
+  for (const m of moves) relocate(edit, it, m.lines, { dt: -m.shift });
+  return { ok: true, moved: moves.length };
+}
+
+/**
+ * lines : lignes concernées (consécutives d'un même bloc).
+ * o : { text, size, color, face, bold, italic, align, dx, dy, scan }
+ */
+export async function editText(doc, page, model, lines, o) {
+  const { it, geom } = model;
+  const edit = new PageEdit(doc, page, it);
+  const { u, n } = lines[0];
+  const em0 = o.em0 || lines[0].em, k = o.size ? o.size / em0 : 1;
+  const block = lines[0].block;
+  const report = { fallback: null, missing: [] };
+
+  // --- ancien texte, caractère par caractère
+  const old = [], startOf = [];
+  lines.forEach((L, i) => {
+    startOf.push(old.length);
+    const deco = decorations(it, L);
+    for (const c of L.chars) {
+      const e = { ch: c.ch, g: c.g, sub: c.sub, n: c.n, extra: c.extra, line: i, gap: c.gap, after: c.after };
+      e.s = c.g ? c.g.s : c.after.s + c.after.adv; e.e = c.g ? c.g.s + c.g.adv : e.s + c.gap;
+      e.deco = deco.filter((d) => (e.s + e.e) / 2 > d.a - 0.05 * L.em && (e.s + e.e) / 2 < d.b + 0.05 * L.em);
+      old.push(e);
+    }
+    if (i + 1 < lines.length) { if (!L.soft) old.push({ ch: '\n', line: i, brk: 'hard' }); else if (!L.hyph) old.push({ ch: ' ', line: i, brk: 'soft' }); }
+  });
+  let txt = o.text === undefined ? old.map((e) => e.ch) : Array.from(o.text.replace(/\r\n?/g, '\n').replace(/\t/g, '    ').normalize('NFC'));
+  while (txt.length && /\s/.test(txt[txt.length - 1])) txt.pop();
+  const removeAll = !txt.length || !txt.some((c) => c !== ' ' && c !== '\n');
+
+  const dx = o.dx || 0, dy = o.dy || 0, ds = dx * u[0] + dy * u[1], dt = dx * n[0] + dy * n[1];
+  const align = o.align || o.autoAlign || 'left';
+  const restyled = k !== 1 || o.face !== undefined || o.bold !== undefined || o.italic !== undefined;
+  const cosmetic = !!(o.color || ds || dt || o.scan);
+
+  // --- correspondances
+  const { map, prefix, suffix } = o.text === undefined ? { map: txt.map((_, i) => i), prefix: txt.length, suffix: txt.length } : alignText(old.map((e) => e.ch), txt);
+  if (!removeAll && prefix === txt.length && txt.length === old.length && !restyled && !cosmetic && !(o.align && o.align !== o.autoAlign)) return null;
+
+  const reflow = o.text !== undefined || restyled || (o.align && o.align !== o.autoAlign);
+  if (!reflow && !o.scan) {
+    const top = relocate(edit, it, lines, { ds, dt, color: o.color });
+    if (ds || dt) touchLinks(edit, lines, [dx, dy]);
+    return { page: edit.finish(), anchor: top, report };
+  }
+
+  // --- style de chaque caractère
+  const memo = new Map();
+  const restyle = (st) => {
+    let r = memo.get(st);
+    if (!r) {
+      r = { ...st, size: st.size * k, em: st.em * k };
+      if (o.color) r.color = o.color;
+      if (o.scan) { r.Tr = 0; r.color = o.color || o.scan.fg; }
+      const nb = o.bold !== undefined && o.bold !== st.bold, ni = o.italic !== undefined && o.italic !== st.italic;
+      if (o.face !== undefined || nb || ni) {
+        r.want = faceId(o.face || matchFamily(st.pdf), o.bold ?? st.bold, o.italic ?? st.italic);
+      }
+      memo.set(st, r);
+    }
+    return r;
+  };
+  const styleOfOld = (i) => { for (let d = 0; d < old.length; d++) for (const j of [i - d, i + d]) { const e = old[j]; if (e && (e.g || e.after)) return { st: styleOf((e.g || e.after).show), e }; } return null; };
+  const src = new Array(txt.length);
+  {
+    let j = 0;
+    while (j < txt.length) {
+      if (map[j] >= 0) { src[j] = styleOfOld(map[j]); j++; continue; }
+      let j1 = j; while (j1 < txt.length && map[j1] < 0) j1++;
+      const oa = j > 0 ? map[j - 1] + 1 : 0, ob = j1 < txt.length ? map[j1] : old.length;
+      for (let q = j; q < j1; q++) {
+        let s = null;
+        if (ob > oa) { // remplacement : on reprend le style du texte remplacé
+          let i = Math.min(ob - 1, oa + (q - j));
+          while (i > oa && !(old[i].g && old[i].ch !== ' ')) i--;
+          if (old[i].g) s = styleOfOld(i);
+        }
+        if (!s) s = oa > 0 ? styleOfOld(oa - 1) : styleOfOld(ob < old.length ? ob : 0);
+        src[q] = s;
+      }
+      j = j1;
+    }
+  }
+
+  // --- atomes (grappes indivisibles)
+  let atoms = [];
+  // Même lettre, même glyphe que dans le texte modifié (petites capitales, chiffres elzéviriens…)
+  const local = new Map();
+  for (const e of old) if (e.g && e.n === 1 && !e.extra) { const f = e.g.show.font; if (!local.has(f)) local.set(f, new Map()); if (!local.get(f).has(e.ch)) local.get(f).set(e.ch, e.g.g); }
+  const encodeDoc = (st, ch) => { const g = (local.get(st.pdf) && local.get(st.pdf).get(ch)) || st.pdf.encode(ch); return g ? { bytes: st.pdf.bytesOf(g), w: g.w } : null; };
+  const adv = (st, w) => (w * st.size + (st.Tc || 0) * k) * st.Tz * st.ux;
+  for (let j = 0; j < txt.length;) {
+    const ch = txt[j], oi = map[j], e = oi >= 0 ? old[oi] : null;
+    if (ch === '\n') { atoms.push({ nl: true, i0: oi, i1: oi, j }); j++; continue; }
+    const st = restyle(src[j].st), deco = e && !e.brk ? e.deco : src[j].e.deco;
+    if (e && e.g && !st.want) {
+      let ok = e.sub === 0;
+      for (let q = 1; q < e.n && ok; q++) ok = map[j + q] === oi + q;
+      if (ok) {
+        const gs = [e.g, ...(e.extra || [])], L = lines[e.line];
+        atoms.push({
+          ch: txt.slice(j, j + e.n).join(''), st, space: ch === ' ' && e.n === 1, i0: oi, i1: oi + e.n - 1, j, deco, nb: e.g.g.nb,
+          draw: gs.map((g) => ({ st: restyle(styleOf(g.show)), bytes: g.show.font.bytesOf(g.g), w: g.nat * k, ds: (g.s - e.g.s) * k, dt: (g.t - L.t) * k })),
+          nat: (ch === ' ' ? g0nat(e.g) : e.g.adv) * k, vis: e.g.nat * k,
+        });
+        j += e.n; continue;
+      }
+    }
+    if (ch === ' ') {
+      const gap = e && e.gap && !st.want && align !== 'justify' ? e.gap * k : null;
+      const enc = st.want || (e && !e.g && !e.brk) ? null : encodeDoc(st, ' ');
+      atoms.push({ ch, st, space: true, i0: oi, i1: oi, j, deco, draw: enc ? [{ st, bytes: enc.bytes, w: adv({ ...st, Tc: 0 }, enc.w), ds: 0, dt: 0 }] : [], nat: gap ?? (enc ? adv(st, enc.w) : st.pdf.spaceWidth * st.size * st.Tz * st.ux), vis: 0, wantSpace: !!st.want });
+      j++; continue;
+    }
+    const enc = st.want ? null : encodeDoc(st, ch);
+    const lift = e && e.g ? (e.g.t - lines[e.line].t) * k : src[j].e.g && src[j].e.g.em < 0.85 * lines[src[j].e.line].em && oi < 0 ? (src[j].e.g.t - lines[src[j].e.line].t) * k : 0;
+    atoms.push({ ch, st, i0: oi, i1: oi, j, deco, lift, enc, nb: ch === '\u00a0' || ch === '\u202f', draw: enc ? [{ st, bytes: enc.bytes, w: adv({ ...st, Tc: 0 }, enc.w), ds: 0, dt: lift }] : null, nat: enc ? adv(st, enc.w) : 0, vis: enc ? adv({ ...st, Tc: 0 }, enc.w) : 0 });
+    j++;
+  }
+
+  // --- caractères absents : le mot entier passe dans une police proche
+  const appStyle = new Map();
+  const appOf = async (st, id) => {
+    const key = id; let m = appStyle.get(st); if (!m) appStyle.set(st, (m = new Map()));
+    if (!m.has(key)) {
+      const face = await doc.faces.get(id);
+      m.set(key, { ...st, app: face, pdf: null, size: st.em / st.ny, Tc: 0, Tr: st.Tr === 3 ? 0 : st.Tr });
+    }
+    return m.get(key);
+  };
+  const toApp = async (list, why) => {
+    const out = [];
+    for (const a of list) {
+      for (const ch of Array.from(a.ch)) {
+        const id = a.st.want || faceId(matchFamily(a.st.pdf), a.st.bold, a.st.italic);
+        let st = await appOf(a.st, id), g = st.app.encode(ch);
+        if (!g) { for (const alt of [faceId('arimo', a.st.bold, a.st.italic), 'symboles-R']) { const s2 = await appOf(a.st, alt); g = s2.app.encode(ch); if (g) { st = s2; break; } } }
+        if (!g) { if (!report.missing.includes(ch)) report.missing.push(ch); continue; }
+        if (why && !report.fallback) report.fallback = { family: FAMILY.get(st.app.key).label, chars: why };
+        const w = g.w * st.size * st.Tz * st.ux, lift = a.lift ?? (a.draw && a.draw[0] ? a.draw[0].dt : 0);
+        out.push({ ch, st, space: a.space, i0: a.i0, i1: a.i1, j: a.j, deco: a.deco, draw: [{ st, bytes: g.bytes, w, ds: 0, dt: lift }], nat: w, vis: a.space ? 0 : w, conv: true });
+      }
+    }
+    return out;
+  };
+  {
+    const out = []; let word = [];
+    const flush = async () => {
+      if (!word.length) return;
+      const bad = word.filter((a) => !a.draw);
+      if (bad.length) out.push(...await toApp(word, bad.some((a) => !a.st.want) ? bad.filter((a) => !a.st.want).map((a) => a.ch).join('') : null)); else out.push(...word);
+      word = [];
+    };
+    for (const a of atoms) {
+      if (a.nl) { await flush(); out.push(a); } else if (a.space) { await flush(); if (a.wantSpace) out.push(...await toApp([a], null)); else out.push(a); } else word.push(a);
+    }
+    await flush();
+    atoms = out;
+  }
+
+  // --- avance de chaque atome : on garde les espacements d'origine entre lettres conservées
+  const just = align === 'justify';
+  for (let q = 0; q < atoms.length; q++) {
+    const a = atoms[q], b = atoms[q + 1];
+    a.adv = a.nat;
+    if (a.nl || a.conv || !b || b.nl || b.conv || a.i1 < 0 || b.i0 !== a.i1 + 1) continue;
+    const ea = old[a.i0], eb = old[b.i0];
+    if (ea.brk || eb.brk || ea.line !== eb.line) continue;
+    if (a.space && just) continue;
+    a.adv = (eb.s - ea.s) * k;
+  }
+
+  // --- mise en lignes
+  const lead = lines.length > 1 ? med(lines.slice(1).map((L, i) => lines[i].t - L.t)) : block && block.lines.length > 1 ? med(block.lines.slice(1).map((L, i) => block.lines[i].t - L.t)) : 1.2 * lines[0].em;
+  const cont = lines.slice(1).filter((L, i) => lines[i].soft).map((L) => L.s0);
+  const first = lines[0].s0, contLeft = cont.length ? med(cont) : lines.length > 1 ? med(lines.slice(1).map((l) => l.s0)) : first;
+  const bl = lines.length > 1 && block ? block.lines : lines;
+  const boxL = Math.min(...lines.map((l) => l.s0)), boxR = lines.length > 1 ? Math.max(...bl.map((l) => l.s1)) : lines[0].s1;
+  const corners = [[geom.box[0], geom.box[1]], [geom.box[2], geom.box[1]], [geom.box[2], geom.box[3]], [geom.box[0], geom.box[3]]].map(([x, y]) => x * u[0] + y * u[1]);
+  const pl = Math.min(...corners), pr = Math.max(...corners), mR = Math.max(6, Math.min(28, pr - boxR)), mL = Math.max(6, Math.min(28, boxL - pl));
+  const cen = lines.length > 1 && align === 'center' ? med(bl.map((l) => (l.s0 + l.s1) / 2)) : (boxL + boxR) / 2;
+  const single = lines.length === 1;
+  const leftOf = (i, paraStart, atom) => {
+    if (!paraStart) return contLeft;
+    if (i === 0) return first;
+    const e = atom && atom.i0 >= 0 ? old[atom.i0] : null;
+    return e && atom.i0 === startOf[e.line] ? lines[e.line].s0 : contLeft;
+  };
+  const widthMax = (x0) => {
+    if (align === 'center') return single ? 2 * Math.min(cen - pl - mL, pr - mR - cen) : Math.max(boxR - boxL, 4);
+    if (align === 'right') return single ? boxR - pl - mL : boxR - boxL;
+    return (single ? Math.max(boxR, pr - mR) : boxR) - x0 + 0.02 * lines[0].em * k;
+  };
+
+  let plan = []; // { atoms, i (indice de ligne), hard, keep }
+  if (removeAll) plan = [];
+  else {
+    // Les lignes situées avant la modification gardent leur découpage et leur place.
+    let from = 0, line = 0;
+    if (!restyled && !(o.align && o.align !== o.autoAlign)) {
+      const pOld = Math.min(prefix, old.length - 1);
+      let lp = lines.length - 1; while (lp > 0 && startOf[lp] > pOld) lp--;
+      if (prefix >= old.length) lp = lines.length - 1;
+      if (lp > 0 && lines[lp - 1].soft) { let sp = false; for (let q = startOf[lp]; q < Math.min(prefix, old.length); q++) if (old[q].ch === ' ') sp = true; if (!sp) lp--; }
+      line = lp;
+      while (from < atoms.length && atoms[from].j < startOf[lp]) from++;
+      for (let q = 0; q < lp; q++) plan.push({ i: q, keep: true });
+    }
+    let cur = [], w = 0, brk = -1, para = line === 0 || !lines[line - 1].soft;
+    const close = (list, hard) => {
+      let a = 0, b = list.length; while (a < b && list[a].space) a++; while (b > a && list[b - 1].space) b--;
+      plan.push({ atoms: list.slice(a, b), i: plan.length, hard, para }); para = hard;
+    };
+    const sfx = txt.length - suffix;
+    let q = from;
+    const newLine = () => { cur = []; w = 0; brk = -1; };
+    newLine();
+    while (q < atoms.length) {
+      // Rattrapage : la suite est identique et commence une ancienne ligne -> on garde ses coupures
+      const a = atoms[q];
+      if (!cur.length && q > from && !restyled && a.i0 >= 0 && a.j >= sfx && !a.nl) {
+        const ol = startOf.indexOf(a.i0);
+        if (ol > 0 && atoms.slice(q).every((x) => !x.conv)) {
+          const shift = plan.length - ol;
+          for (let z = ol; z < lines.length; z++) plan.push({ i: z + shift, keep: shift === 0, from: z, shift });
+          q = atoms.length; cur = null; break;
+        }
+      }
+      if (a.nl) { close(cur, true); newLine(); q++; continue; }
+      if (!cur.length && a.space && !para) { q++; continue; }
+      const limit = widthMax(leftOf(plan.length, para, cur[0] || a));
+      if (w + a.vis > limit && brk > 0 && !a.space) {
+        const back = cur.length - brk; const head = cur.slice(0, brk);
+        close(head, false); q -= back; newLine();
+        while (q < atoms.length && atoms[q].space) q++;
+        continue;
+      }
+      cur.push(a); w += a.adv;
+      const nx = atoms[q + 1];
+      const glue = a.nb || (nx && /^[:;!?»%€)\]]/.test(nx.ch || '')) || (cur.length > 1 && cur[cur.length - 2].ch === '«');
+      if (a.space && !glue) brk = cur.length;
+      else if (a.ch === '-' && cur.length > 3 && nx && /^[a-zà-ÿ]/i.test(nx.ch || '')) brk = cur.length;
+      q++;
+    }
+    if (cur && cur.length) close(cur, true);
+  }
+
+  // --- ce qui disparaît, ce qui se redessine
+  const keepLines = new Set(plan.filter((p) => p.keep).map((p) => p.from ?? p.i));
+  const gone = new Set(), decoGone = new Set(); let anchor = null;
+  lines.forEach((L, i) => {
+    if (keepLines.has(i)) return;
+    for (const g of L.glyphs) gone.add(g);
+    for (const r of L.shadows) for (const g of r.glyphs) gone.add(g);
+    for (const d of decorations(it, L)) decoGone.add(d);
+  });
+  if (!gone.size) return null;
+  for (const g of gone) if (!anchor || g.show.id > anchor.id) anchor = g.show;
+  edit.removeGlyphs(gone);
+  for (const d of decoGone) edit.removeThin(d.thin);
+
+  const segs = [], polys = []; let top = null, box = null;
+  const grow = (s, t) => { const x = s * u[0] + t * n[0], y = s * u[1] + t * n[1]; box = box ? [Math.min(box[0], x), Math.min(box[1], y), Math.max(box[2], x), Math.max(box[3], y)] : [x, y, x, y]; };
+  const lineT = (i) => dt + (k !== 1 ? lines[0].t - i * lead * k : i < lines.length ? lines[i].t : lines[lines.length - 1].t - (i - lines.length + 1) * lead);
+  const drawLine = (list, x0, t, L0) => {
+    let s = x0; const placed = [];
+    for (const a of list) { placed.push([a, s]); s += a.adv; }
+    const lastA = list[list.length - 1];
+    const x1 = lastA ? placed[placed.length - 1][1] + (lastA.vis || lastA.adv) : x0;
+    const offs = [[0, 0]];
+    if (L0) for (const r of L0.shadows) { const g = r.glyphs[0]; const m = L0.runs.find((q) => (q.shadows || []).includes(r)); if (m) { const f = m.glyphs[0]; const o2 = [(g.s - f.s) * k, (g.t - f.t) * k]; if (!offs.some((z) => Math.abs(z[0] - o2[0]) + Math.abs(z[1] - o2[1]) < 0.02 * L0.em) && offs.length < 5) offs.push(o2); } }
+    for (const [ox, ot] of offs) {
+      let seg = null;
+      for (const [a, x] of placed) for (const d of a.draw) {
+        const g = { s: x + d.ds + ox, t: t + d.dt + ot, bytes: d.bytes, w: d.w };
+        if (!seg || seg.st !== d.st || Math.abs(seg.t - g.t) > 0.004 * d.st.em) { seg = { st: d.st, t: g.t, glyphs: [] }; segs.push(seg); }
+        seg.glyphs.push(g);
+        if (!top) top = { x: g.s * u[0] + g.t * n[0], y: g.s * u[1] + g.t * n[1] };
+      }
+    }
+    const em = Math.max(...list.map((a) => (a.st ? a.st.em : 0)), 1);
+    grow(x0 - 0.05 * em, t - 0.25 * em); grow(x1 + 0.05 * em, t + 0.85 * em);
+    // Soulignements et barrés : retracés à la nouvelle longueur
+    let cur = null;
+    const flush = () => { if (cur) polys.push(cur); cur = null; };
+    for (const [a, x] of placed) {
+      const d = (a.deco || [])[0];
+      if (!d) { flush(); continue; }
+      if (cur && cur.d.thin !== d.thin && Math.abs(cur.d.dt - d.dt) > 0.05 * em) flush();
+      if (!cur) cur = { d, a: x, b: x, t, k, col: o.color || (o.scan ? o.scan.fg : null), txt: a.st };
+      cur.b = x + (a.vis || a.adv);
+    }
+    flush();
+    return x1;
+  };
+
+  for (const p of plan) {
+    if (p.keep) continue;
+    if (p.from !== undefined) { // ligne identique, seulement décalée verticalement
+      const L = lines[p.from];
+      const list = atoms.filter((a) => a.i0 >= 0 && !a.nl && old[a.i0].line === p.from && !old[a.i0].brk);
+      restoreSteps(list, old);
+      drawLine(list, L.s0 + ds, lineT(p.i), L);
+      continue;
+    }
+    if (!p.atoms.length) continue;
+    const L0 = lines[Math.min(p.i, lines.length - 1)];
+    const lastA = p.atoms[p.atoms.length - 1];
+    const width = p.atoms.slice(0, -1).reduce((s, a) => s + a.adv, 0) + (lastA.vis || lastA.adv);
+    let x0 = leftOf(p.i, p.para, p.atoms[0]);
+    if (align === 'right') x0 = boxR - width;
+    else if (align === 'center') x0 = cen - width / 2;
+    else if (just && !p.hard) {
+      const sp = p.atoms.filter((a) => a.space); const slack = boxR - x0 - width;
+      if (sp.length && slack > -0.4 * sp.length * lines[0].em * k * 0.26 && slack < sp.length * 0.9 * lines[0].em * k) for (const a of sp) a.adv += slack / sp.length;
+    }
+    drawLine(p.atoms, x0 + ds, lineT(p.i), L0);
+  }
+
+  // --- texte d'une page numérisée : on recouvre l'image avant d'écrire
+  let cover = '';
+  if (o.scan) {
+    const L1 = lines, em = lines[0].em;
+    for (const L of L1) {
+      const pts = [[L.s0 - 0.12 * em, L.t - 0.27 * em], [L.s1 + 0.12 * em, L.t - 0.27 * em], [L.s1 + 0.12 * em, L.t + 0.86 * em], [L.s0 - 0.12 * em, L.t + 0.86 * em]].map(([s, t]) => [s * u[0] + t * n[0], s * u[1] + t * n[1]]);
+      for (const p of pts) box = box ? [Math.min(box[0], p[0]), Math.min(box[1], p[1]), Math.max(box[2], p[0]), Math.max(box[3], p[1])] : [p[0], p[1], p[0], p[1]];
+      cover += poly(pts) + '\n';
+    }
+  }
+  if (segs.length || cover) {
+    const tg = o.scan ? { c: it.root, pos: null, gs: { ctm: IDENT, clip: null, ca: 1 } } : edit.target(anchor, box, lines[0].em * k);
+    const inv = invert(tg.gs.ctm);
+    let out = '';
+    if (cover) out += `q ${rgbOf(o.scan.bg).map((v) => fmt(v)).join(' ')} rg\n${cover}Q\n`;
+    if (polys.length) {
+      out += 'q\n';
+      for (const p of polys) {
+        out += bar(inv, u, n, p.a, p.b, p.t + p.d.dt * p.k, p.d.h * Math.max(1, Math.sqrt(p.k)), p.col ? rgbOf(p.col) : p.d.paint.rgb || [0, 0, 0]) + '\n';
+      }
+      out += 'Q\n';
+    }
+    if (segs.length) out += emitSegments(edit, tg, segs, u, n);
+    edit.put(tg, out);
+  }
+  if (removeAll || ds || dt) touchLinks(edit, lines, removeAll ? null : [dx, dy]);
+  // Le texte prend plus de place qu'avant : la suite de la colonne se décale si elle le peut
+  const used = plan.filter((p) => p.keep || p.from !== undefined || p.atoms.length), lastI = used.length ? Math.max(...used.map((p) => p.i)) : 0;
+  const longer = removeAll ? 0 : lines[lines.length - 1].t - (lineT(lastI) - dt);
+  if (longer > 0.3 * lines[0].em && !ds && !dt && !o.scan) {
+    const r = pushDown(edit, model, lines, longer, { a: boxL, b: Math.max(boxR, boxL + 1) });
+    if (!r.ok) report.overflow = true;
+  }
+  return { page: edit.finish(), anchor: top, report };
+}
+
+const g0nat = (g) => g.nat + g.show.Tc * g.show.Tz * Math.hypot(g.show.lin[0], g.show.lin[1]);
+function restoreSteps(list, old, k = 1) {
+  for (let q = 0; q < list.length; q++) {
+    const a = list[q], b = list[q + 1];
+    if (a.conv) continue;
+    a.adv = b && !b.conv ? (old[b.i0].s - old[a.i0].s) * k : (old[a.i1].e - old[a.i0].s) * k;
+  }
+}
+
+/** Liens cliquables posés sur le texte : supprimés ou déplacés avec lui. */
+function touchLinks(edit, lines, move) {
+  const { ctx, page } = edit;
+  const an = get(ctx, page, 'Annots');
+  if (!(an instanceof PDFArray)) return;
+  const { u, n } = lines[0];
+  const pts = [];
+  for (const L of lines) for (const [s, t] of [[L.s0, L.t - 0.35 * L.em], [L.s1, L.t + 1.05 * L.em]]) pts.push([s * u[0] + t * n[0], s * u[1] + t * n[1]]);
+  const b = bboxOf(pts), tol = 0.3 * lines[0].em + 1;
+  const list = []; let changed = false;
+  for (let i = 0; i < an.size(); i++) {
+    const r = an.get(i), d = deref(ctx, r);
+    if (d instanceof PDFDict && nameOf(get(ctx, d, 'Subtype')) === 'Link') {
+      const q = numsOf(ctx, get(ctx, d, 'Rect'));
+      const x0 = q && Math.min(q[0], q[2]), x1 = q && Math.max(q[0], q[2]), y0 = q && Math.min(q[1], q[3]), y1 = q && Math.max(q[1], q[3]);
+      if (q && x0 >= b[0] - tol && x1 <= b[2] + tol && y0 >= b[1] - tol && y1 <= b[3] + tol) {
+        changed = true;
+        if (!move) continue;
+        const nd = d.clone(); nd.set(N('Rect'), ctx.obj([x0 + move[0], y0 + move[1], x1 + move[0], y1 + move[1]])); nd.delete(N('QuadPoints'));
+        list.push(ctx.register(nd)); continue;
+      }
+    }
+    list.push(r);
+  }
+  if (!changed) return;
+  edit.out = edit.out || page.clone();
+  edit.out.set(N('Annots'), ctx.obj(list));
+}
+
+/* ------------------------------------------------------------------ */
+/* Ajouter du texte                                                    */
+/* ------------------------------------------------------------------ */
+const viewAxes = (geom) => {
+  const m = geom.fromView;
+  return { u: [m[0], m[1]], n: [-m[2], -m[3]] };
+};
+
+/** o : { x, y (coin haut-gauche, repère affiché), text, size, color, face, bold, italic, align, width } */
+export async function addText(doc, page, model, o) {
+  const { it, geom } = model, edit = new PageEdit(doc, page, it), { u, n } = viewAxes(geom);
+  const report = { fallback: null, missing: [] };
+  const base = { size: o.size, Tz: 1, lin: [u[0], u[1], n[0], n[1]], ux: 1, ny: 1, em: o.size, Tr: 0, ca: 1, color: o.color, Tc: 0 };
+  const st0 = { ...base, app: await doc.faces.get(faceId(o.face || 'arimo', o.bold, o.italic)) };
+  const alts = [];
+  const p0 = apply(geom.fromView, o.x, o.y);
+  const s0 = p0[0] * u[0] + p0[1] * u[1], t0 = p0[0] * n[0] + p0[1] * n[1] - 0.82 * o.size;
+  const rows = o.text.replace(/\r\n?/g, '\n').replace(/\t/g, '    ').normalize('NFC').split('\n');
+  const laid = [];
+  for (const row of rows) {
+    let gl = [], w = 0;
+    for (const ch of Array.from(row)) {
+      let st = st0, g = st0.app.encode(ch);
+      if (!g) for (const id of [faceId('arimo', o.bold, o.italic), 'symboles-R']) { let a = alts.find((x) => x.app.id === id); if (!a) { a = { ...base, app: await doc.faces.get(id) }; alts.push(a); } g = a.app.encode(ch); if (g) { st = a; break; } }
+      if (!g) { if (!report.missing.includes(ch)) report.missing.push(ch); continue; }
+      gl.push({ st, bytes: g.bytes, w: g.w * o.size, s: w }); w += g.w * o.size;
+    }
+    laid.push({ gl, w });
+  }
+  const W = Math.max(...laid.map((l) => l.w)), segs = []; let top = null;
+  laid.forEach((l, i) => {
+    const off = s0 + (o.align === 'right' ? W - l.w : o.align === 'center' ? (W - l.w) / 2 : 0), t = t0 - i * 1.2 * o.size;
+    let seg = null;
+    for (const g of l.gl) {
+      if (!seg || seg.st !== g.st) { seg = { st: g.st, glyphs: [] }; segs.push(seg); }
+      seg.glyphs.push({ s: g.s + off, t, bytes: g.bytes, w: g.w });
+    }
+    if (!top && l.gl.length) top = { x: off * u[0] + t * n[0], y: off * u[1] + t * n[1] };
+  });
+  if (!segs.length) return report.missing.length ? { page: null, report } : null;
+  const tg = { c: it.root, pos: null, gs: { ctm: IDENT, clip: null, ca: 1 } };
+  edit.put(tg, emitSegments(edit, tg, segs, u, n));
+  return { page: edit.finish(), anchor: top, report };
+}
+
+/* ------------------------------------------------------------------ */
+/* Images et caches                                                    */
+/* ------------------------------------------------------------------ */
+/** quad affiché [hg, hd, bd, bg] -> matrice du carré unité vers la page */
+export function quadToMatrix(geom, q) {
+  const [tl, , br, bl] = q.map(([x, y]) => apply(geom.fromView, x, y));
+  return [br[0] - bl[0], br[1] - bl[1], tl[0] - bl[0], tl[1] - bl[1], bl[0], bl[1]];
+}
+
+export function embedImage(ctx, im) {
+  if (im.ref) return im.ref;
+  if (im.kind === 'jpeg') {
+    im.ref = ctx.register(ctx.stream(im.bytes, { Type: 'XObject', Subtype: 'Image', Width: im.w, Height: im.h, ColorSpace: 'DeviceRGB', BitsPerComponent: 8, Filter: 'DCTDecode' }));
+    return im.ref;
+  }
+  const n = im.w * im.h, d = im.rgba, rgb = new Uint8Array(n * 3), al = new Uint8Array(n); let opaque = true, gray = true;
+  for (let i = 0, p = 0, q = 0; i < n; i++, p += 4) {
+    const r = d[p], g = d[p + 1], b = d[p + 2];
+    rgb[q++] = r; rgb[q++] = g; rgb[q++] = b; al[i] = d[p + 3];
+    if (d[p + 3] !== 255) opaque = false;
+    if (r !== g || g !== b) gray = false;
+  }
+  const base = { Type: 'XObject', Subtype: 'Image', Width: im.w, Height: im.h, BitsPerComponent: 8 };
+  const data = gray ? rgb.filter((_, i) => i % 3 === 0) : rgb;
+  const extra = opaque ? {} : { SMask: ctx.register(ctx.flateStream(al, { ...base, ColorSpace: 'DeviceGray' })) };
+  im.ref = ctx.register(ctx.flateStream(data, { ...base, ColorSpace: gray ? 'DeviceGray' : 'DeviceRGB', ...extra }));
+  return im.ref;
+}
+
+/** Plus grand groupe q…Q ne dessinant que cette image (son détourage la suit alors). */
+function soleLevel(img) {
+  let best = null;
+  for (let l = img.level; l && l.parent && l.close != null; l = l.parent) { if (l.paints === 1) best = l; else break; }
+  return best;
+}
+
+/** Déplace, redimensionne ou pivote une image : `to` est la nouvelle matrice page. */
+export function moveImage(doc, page, model, img, to) {
+  const edit = new PageEdit(doc, page, model.it), c = img.ctx, inv = invert(img.ctm);
+  if (!inv) return null;
+  const D = mul(inv, to); // transformation page -> page
+  const lv = soleLevel(img), box = bboxOf([[0, 0], [1, 0], [1, 1], [0, 1]].map(([x, y]) => apply(to, x, y)));
+  const outer = lv ? lv.saved.clip : img.clip;
+  const inside = !outer || (box[0] >= outer[0] - 0.5 && box[1] >= outer[1] - 0.5 && box[2] <= outer[2] + 0.5 && box[3] <= outer[3] + 0.5);
+  if (lv && inside && invert(lv.saved.ctm)) {
+    const C = lv.saved.ctm;
+    edit.patch(c, lv.bodyStart, lv.bodyStart, ` ${fmtM(mul(mul(C, D), invert(C)))} cm `);
+    return { page: edit.finish() };
+  }
+  if (inside || img.inline) {
+    const body = c.bytes.subarray(img.start, img.end), M = fmtM(mul(to, inv));
+    edit.patch(c, img.start, img.end, concat([latin1(`q ${M} cm `), body, latin1(' Q')]));
+    return { page: edit.finish() };
+  }
+  // Hors du détourage d'origine : on redessine plus haut dans la pile
+  edit.patch(c, img.start, img.end, '');
+  const tg = edit.target({ ctx: c, level: img.level, bt: null, end: null }, box, 1), ti = invert(tg.gs.ctm);
+  let clip = '';
+  if (img.clip && lv) {
+    const q = [[img.clip[0], img.clip[1]], [img.clip[2], img.clip[1]], [img.clip[2], img.clip[3]], [img.clip[0], img.clip[3]]].map(([x, y]) => apply(mul(D, ti), x, y));
+    clip = q.map(([x, y], i) => `${fmt(x, 3)} ${fmt(y, 3)} ${i ? 'l' : 'm'}`).join(' ') + ' h W n ';
+  }
+  const nm = edit.name(tg.c, 'XObject', img.ref || doc.ctx.register(img.stream), 'MDFi');
+  edit.put(tg, `q ${clip}${fmtM(mul(to, ti))} cm ${pdfName(nm)} Do Q`);
+  return { page: edit.finish() };
+}
+
+/** Remplace une image par une autre, dessinée selon la matrice page `to`. */
+export function replaceImage(doc, page, model, img, im, to) {
+  const edit = new PageEdit(doc, page, model.it), c = img.ctx, inv = invert(img.ctm);
+  const ref = embedImage(doc.ctx, im);
+  edit.done.add(img);
+  if (inv) {
+    const nm = edit.name(c, 'XObject', ref, 'MDFi');
+    edit.patch(c, img.start, img.end, `q ${fmtM(mul(to, inv))} cm ${pdfName(nm)} Do Q`);
+  } else return addImage(doc, page, model, im, to);
+  if (img.name) edit.dropXObject(c, img.name);
+  return { page: edit.finish() };
+}
+
+export function removeImage(doc, page, model, img) {
+  const edit = new PageEdit(doc, page, model.it);
+  edit.done.add(img);
+  edit.patch(img.ctx, img.start, img.end, '');
+  if (img.name) edit.dropXObject(img.ctx, img.name);
+  return { page: edit.finish() };
+}
+
+export function addImage(doc, page, model, im, to) {
+  const edit = new PageEdit(doc, page, model.it), c = model.it.root;
+  const nm = edit.name(c, 'XObject', embedImage(doc.ctx, im), 'MDFi');
+  edit.tail(c, `q ${fmtM(to)} cm ${pdfName(nm)} Do Q\n`);
+  return { page: edit.finish() };
+}
+
+/** Cache : rectangle opaque, balisé pour rester sélectionnable ensuite. */
+export function addCover(doc, page, model, quad, color) {
+  const edit = new PageEdit(doc, page, model.it), pts = quad.map(([x, y]) => apply(model.geom.fromView, x, y)), b = bboxOf(pts);
+  edit.tail(model.it.root, coverOps(b, color) + '\n');
+  return { page: edit.finish() };
+}
+const coverOps = (b, color) => `/MDFcover BMC q ${rgbOf(color).map((v) => fmt(v)).join(' ')} rg ${fmt(b[0], 3)} ${fmt(b[1], 3)} ${fmt(b[2] - b[0], 3)} ${fmt(b[3] - b[1], 3)} re f Q EMC`;
+export function changeCover(doc, page, model, cv, quad, color) {
+  const edit = new PageEdit(doc, page, model.it);
+  if (!quad) edit.patch(cv.ctx, cv.start, cv.close, '');
+  else edit.patch(cv.ctx, cv.start, cv.close, coverOps(bboxOf(quad.map(([x, y]) => apply(model.geom.fromView, x, y))), color));
+  return { page: edit.finish() };
+}

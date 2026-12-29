@@ -1,0 +1,17 @@
+{
+  "name": "mdfpdftt",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Modif PDF : modifier le texte et les images d'un PDF et fusionner des PDF, sur iPhone, hors ligne.",
+  "scripts": {
+    "build": "node tools/build.mjs",
+    "test": "node --test tests/",
+    "serve": "node tools/serve.mjs"
+  },
+  "devDependencies": {
+    "@cantoo/pdf-lib": "^2.11.1",
+    "@embedpdf/pdfium": "^2.15.1",
+    "esbuild": "^0.28.2"
+  }
+}
