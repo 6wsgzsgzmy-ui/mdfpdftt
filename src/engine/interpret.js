@@ -50,7 +50,7 @@ export class Interpreter {
     this.ctx = ctx;
     this.fonts = fontCache || new Map();
     this.hidden = hidden || new Set();
-    this.shows = []; this.images = []; this.covers = []; this.thin = []; this.shapes = []; this.dots = []; this.ctxs = [];
+    this.shows = []; this.images = []; this.covers = []; this.thin = []; this.paths = []; this.dots = []; this.ctxs = [];
     this.budget = 3_000_000;
   }
 
@@ -114,13 +114,13 @@ export class Interpreter {
       if (painted && path) {
         paint();
         // Traits et rectangles fins : candidats au rôle de soulignement
-        if (!hide && pts && (segs === 1 || pathRects === 1)) {
-          const w = path[2] - path[0], h = path[3] - path[1];
-          if (Math.min(w, h) < 4 && Math.max(w, h) > 3) this.thin.push({ ctx: c, start: pathStart, end, pts, bbox: path, painted, gs, level });
-        }
         const pw = path[2] - path[0], ph = path[3] - path[1];
+        const corner = ([x, y]) => Math.min(Math.abs(x - path[0]), Math.abs(x - path[2])) < 0.02 && Math.min(Math.abs(y - path[1]), Math.abs(y - path[3])) < 0.02;
+        const fixed = (painted !== 'stroke' && gs.fill.pattern) || (painted !== 'fill' && gs.stroke.pattern) || false; // motif ancré à la page : ne se déplace pas
+        const rec = { ctx: c, start: pathStart, end, pts, bbox: path, painted, gs, level, clips: wantClip, fixed, simple: !fixed && !!pts && pathRects + segs < 6 && (pathRects ? pathRects === 1 && !segs : pts.length === segs + 1) && pts.every(corner) && (segs !== 1 || Math.min(pw, ph) < 0.6) };
+        if (!hide && pts && (segs === 1 || pathRects === 1 || rec.simple) && Math.min(pw, ph) < 4 && Math.max(pw, ph) > 3) this.thin.push(rec);
+        if (!hide) { if (this.paths.length < 5000) this.paths.push(rec); else this.crowded = true; }
         if (!hide && pw > 0.8 && ph > 0.8 && pw < 12 && ph < 12 && pw < 1.6 * ph && ph < 1.6 * pw && this.dots.length < 3000) this.dots.push([(path[0] + path[2]) / 2, (path[1] + path[3]) / 2]); // puces dessinées
-        if (!hide && this.shapes.length < 4000 && path[2] - path[0] > 4 && path[3] - path[1] > 4) this.shapes.push([[path[0], path[1]], [path[2], path[3]]]);
       }
       if (wantClip && path) gs = { ...gs, clip: inter(gs.clip, path), clipRect: gs.clipRect && pathRects === 1 && segs === 0 && Math.abs(gs.ctm[1]) + Math.abs(gs.ctm[2]) < 1e-6 };
       path = null; pts = null; pathStart = -1; segs = 0; pathRects = 0; wantClip = false;
@@ -250,7 +250,7 @@ export class Interpreter {
         case 'f': case 'F': case 'f*': endPath(start, end, 'fill'); break;
         case 'S': case 's': endPath(start, end, 'stroke'); break;
         case 'B': case 'B*': case 'b': case 'b*': endPath(start, end, 'both'); break;
-        case 'sh': paint(); break;
+        case 'sh': paint(); if (!hide && gs.clip) this.paths.push({ ctx: c, start, end, bbox: gs.clip, gs, level, clips: true, simple: false }); break; // dégradé
         // Contenu balisé
         case 'BMC': case 'BDC': {
           const tag = args[0] instanceof Name ? args[0].n : '';

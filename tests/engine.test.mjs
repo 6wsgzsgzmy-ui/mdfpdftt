@@ -143,3 +143,47 @@ test('page numérisée : corriger une ligne ne fait pas disparaître les autres'
 test('correspondance ancien / nouveau texte', () => {
   const r = alignText(Array.from('contact@exemple.fr'), Array.from('facturation@exemple.fr')); assert.equal(r.suffix >= 11, true); assert.deepEqual(Array.from(alignText(['a', 'b'], ['a', 'x', 'b']).map), [0, -1, 1]);
 });
+
+/* ---------- La suite de la page suit le texte ---------- */
+import { addSteps, dropSteps, planShift } from '../src/engine/flow.js';
+const top = (m, t) => unit(m, t).quad[0][1];
+
+test('un titre qui passe à deux lignes fait descendre textes, image et filets d’autant, et revient à l’identique', async () => {
+  const { S, k, m } = await open(), avant = S.render(k, 1.5), filets = S.doc.model(0).it.paths.map((p) => p.bbox[1]);
+  const long = unit(m, 'Le marché').text + ' et du dimanche matin'; await S.apply(k, { type: 'text', unit: unit(m, 'Le marché').id, text: long }); const n = await S.model(k), d = top(n, 'Touchez cette phrase') - top(m, 'Touchez cette phrase');
+  assert.equal(unit(n, 'Le marché').lines.length, 2); assert.ok(d > 40);
+  for (const t of ['Prix de la semaine', 'Miel de tilleul', '9,50', 'À essayer']) assert.ok(Math.abs(top(n, t) - top(m, t) - d) < 0.1, t);
+  assert.ok(Math.abs(n.images[0].quad[0][1] - m.images[0].quad[0][1] - d) < 0.1); S.doc.model(0).it.paths.forEach((p, i) => assert.ok(Math.abs(filets[i] - p.bbox[1] - d) < 0.1));
+  await S.apply(k, { type: 'text', unit: unit(n, 'Le marché').id, text: unit(m, 'Le marché').text }); assert.ok(pixels(avant, S.render(k, 1.5)) < 30);
+});
+
+test('une cellule de tableau qui s’allonge agrandit toute sa rangée', async () => {
+  const { S, k, m } = await open(); await S.apply(k, { type: 'text', unit: unit(m, 'Miel de tilleul').id, text: 'Miel de tilleul, le pot de cinq cents grammes, récolté par les apiculteurs de la vallée au début du mois de juillet, étiquette faite main' });
+  const n = await S.model(k), d = top(n, 'Pain au levain') - top(m, 'Pain au levain'); assert.equal(unit(n, 'Miel de tilleul').lines.length, 2); assert.ok(d > 8);
+  assert.ok(Math.abs(top(n, '4,20') - top(m, '4,20') - d) < 0.1); assert.ok(Math.abs(top(n, '9,50') - top(m, '9,50')) < 0.1); assert.ok(unit(n, 'Miel de tilleul').quad[1][0] < unit(n, '9,50').quad[0][0]);
+});
+
+test('page pleine : rien ne bouge, l’app prévient', async () => {
+  const L = Array.from({ length: 39 }, (_, i) => [60, 560 - 14 * i, `Ligne numéro ${i + 1} de cette page entièrement remplie de texte.`]), { S, k, m } = await make(L), u = unit(m, 'numéro 2 ');
+  const r = await S.apply(k, { type: 'text', unit: u.id, scope: 'line', line: u.lines.findIndex((l) => l.text.includes('numéro 2 ')), text: 'Ligne numéro 2 beaucoup plus longue que les autres, qui passe donc sur une seconde ligne de texte.' }); assert.ok(r.report.overflow);
+});
+
+test('géométrie : colonnes, rangées de tableau, cadres, pied de page', () => {
+  const page = { a: 0, b: 600, top: 800, bot: 0 }, T = (a, b, t, bot, o = {}) => ({ a, b, top: t, bot, text: true, ...o }), F = (a, b, t, bot) => ({ a, b, top: t, bot, simple: true }), E = { a: 50, b: 280, bot: 600 };
+  const gauche = T(50, 280, 590, 500), droite = T(320, 550, 700, 400), bas = T(320, 550, 390, 300);
+  let r = planShift([gauche, droite, bas], E, 28, page, 12); assert.deepEqual(r.moves, [[gauche, 28]]); // deux colonnes : l'autre reste en place
+  const mur = F(300, 300.5, 640, 590), regle = F(50, 550, 590.5, 590), voisin = T(320, 400, 640, 630), dessous = T(50, 200, 580, 570), autre = T(320, 400, 580, 570);
+  r = planShift([mur, regle, voisin, dessous, autre], E, 14, page, 12); assert.equal(r.how.K, 2); assert.deepEqual(new Set(r.moves.map((x) => x[0])), new Set([regle, dessous, autre])); assert.equal(r.stretch[0][0], mur); // toute la rangée
+  const cadre = F(40, 300, 700, 560); r = planShift([cadre, dessous], { ...E, bot: 640 }, 14, page, 12); assert.equal(r.moves.length + r.stretch.length, 0); // il reste de la place dans le cadre
+  const numero = T(290, 310, 90, 80, { foot: true }); r = planShift([gauche, T(50, 280, 480, 200), numero], E, 28, page, 12); assert.ok(!r.moves.some((x) => x[0] === numero)); // le numéro de page ne bouge pas
+  assert.equal(planShift([T(50, 280, 590, 30)], E, 28, page, 12), null); // plus de place
+});
+
+test('paliers : ajouts et reprises successifs', () => {
+  let S = addSteps([], [[30, 100], [10, 0]], 30); assert.deepEqual(S, [[30, 100], [10, 0]].map(([g, h]) => [g, h && h])); S = dropSteps(S, 5, 5); assert.deepEqual(S, [[25, 100], [5, 0]]); S = dropSteps(S, 25, 25); assert.deepEqual(S, []);
+});
+
+test('mot ajouté après un exposant : style normal du texte', async () => {
+  const { S, k, m } = await make([[60, 500, 'Une surface de 12 m'], [172, 505, '2', 7]]), u = m.units.find((x) => x.text.includes('surface')); assert.equal(u.text, 'Une surface de 12 m2');
+  await S.apply(k, { type: 'text', unit: u.id, text: 'Une surface de 12 m2 environ' }); const l = S.doc.model(0).units[0].lines[0], g = l.chars.find((c, i) => c.ch === 'e' && i > 20); assert.ok(Math.abs(g.g.em - 12) < 0.1);
+});

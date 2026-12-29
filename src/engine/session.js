@@ -163,7 +163,8 @@ export class Session {
     if (!r || !r.page) return { image: this.render(key, scale, rect), report: r ? r.report : null };
     const put = (k) => { for (const x of r.objs || []) this.doc.ctx.assign(x[0], x[k]); };
     put(2); let o; try { o = this.P.open(this.doc.renderBytes(r.page)); } finally { put(1); }
-    try { return { image: rect ? this.P.render(o, 0, scale, ...rect) : this.P.render(o, 0, scale), report: r.report || null }; } finally { this.P.close(o); }
+    const g = this.geom(this.doc.pages[this.at(key)]), quad = r.frame ? r.frame.map(([x, y]) => apply(g.toView, x, y)) : null;
+    try { return { image: rect ? this.P.render(o, 0, scale, ...rect) : this.P.render(o, 0, scale), report: r.report || null, quad }; } finally { this.P.close(o); }
   }
 
   state() { return { pages: this.pageList(), undo: this.doc ? this.doc.undoStack.length : 0, redo: this.doc ? this.doc.redoStack.length : 0 }; }

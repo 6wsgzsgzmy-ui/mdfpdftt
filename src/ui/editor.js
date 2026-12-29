@@ -408,7 +408,7 @@ export class Editor {
         const r = op ? await call('preview', { key: t.key, op, scale: rg.scale, rect: rg.rect }) : { image: await call('render', { key: t.key, scale: rg.scale, rect: rg.rect }) };
         if (this.typer !== t) return;
         if (r.image) { p.keep = true; this.viewer.putDetail(p, r.image, rg, 'aperçu'); }
-        if (t.mark && !t.field) t.mark.hidden = !!op; if (this.box) this.box.classList.toggle('live', !!op);
+        if (t.mark && !t.field) t.mark.hidden = !!op; if (this.box) { this.box.classList.toggle('live', !!op); if (this.sel) this.place(this.box, r.quad || this.sel.quad, p, 2.5 / p.css); }
         this.notes(r.report);
       } catch (e) { console.error(e); if (this.typer === t) t.note.textContent = explain(e); } finally { t.busy = false; if (t.again && this.typer === t) { t.again = false; this.preview(); } }
     }, 130);
@@ -429,7 +429,7 @@ export class Editor {
     if (document.activeElement) document.activeElement.blur();
     if (op) this.run(t.key, op, t.field ? 'Formulaire' : t.unit || t.annot ? 'Texte' : 'Ajout de texte'); else {
       if (p && p.dinfo && p.dinfo.rev === 'aperçu') { if (p.detail) p.detail.remove(); p.detail = null; }
-      if (this.box) this.box.classList.remove('live'); this.tools();
+      this.select(this.sel);
     }
     this.viewer.schedule(0);
   }

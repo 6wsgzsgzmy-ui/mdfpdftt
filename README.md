@@ -4,7 +4,7 @@ Application web pour iPhone (iOS 27) qui modifie des PDF directement sur l'appar
 
 ## Ce qu'elle fait
 
-- **Texte** : touchez un texte pour le corriger, le déplacer, le restyler ou le supprimer. La police, la taille, la couleur et l'alignement d'origine sont conservés ; les paragraphes se recomposent, et la suite de la page se décale si le texte s'allonge.
+- **Texte** : touchez un texte pour le corriger, le déplacer, le restyler ou le supprimer. La police, la taille, la couleur et l'alignement d'origine sont conservés ; les paragraphes se recomposent, et la suite de la page (textes, images, tableaux) descend si le texte s'allonge, puis remonte si vous le raccourcissez.
 - **Ajout de texte** : écrivez où vous voulez sur la page.
 - **Images** : remplacer, déplacer, redimensionner, pivoter, supprimer, ajouter.
 - **Masquer** une zone, utile sur les pages numérisées.
@@ -17,7 +17,7 @@ Aucun document n'est envoyé sur internet.
 
 ## Mettre l'app en ligne avec GitHub Pages
 
-1. Le dépôt doit être public avec un compte GitHub gratuit : **Settings → General → Danger Zone → Change visibility**.
+1. Avec un compte GitHub gratuit, le dépôt doit être public : **Settings → General → Danger Zone → Change visibility**.
 2. **Settings → Pages → Build and deployment** : *Deploy from a branch*, branche `main`, dossier `/ (root)`, puis **Save**.
 3. Après une minute environ, l'app est à l'adresse `https://<compte>.github.io/mdfpdftt/`.
 
@@ -30,14 +30,15 @@ Aucun document n'est envoyé sur internet.
 
 - La plupart des PDF n'embarquent que les lettres déjà utilisées. Si une lettre manque, le mot concerné est écrit avec une police libre proche ; l'app le signale pendant la saisie.
 - « Masquer » cache une zone à l'écran et à l'impression, mais ce qui est dessous reste dans le fichier. Un texte ou une image *supprimés*, eux, en sont réellement retirés.
-- Un PDF protégé contre la modification demande le mot de passe de son propriétaire.
+- Si la page est pleine, un texte allongé recouvre la suite : l'app prévient, et il suffit de réduire ou de déplacer un bloc.
+- Un PDF protégé contre la modification demande le mot de passe de son propriétaire. La copie modifiée n'est plus protégée.
 - Modifier un PDF signé rend sa signature invalide.
 
 ## Organisation du code
 
 | Dossier | Rôle |
 | --- | --- |
-| `src/engine/` | Moteur : lecture du contenu des pages, polices, regroupement en paragraphes, réécriture, fusion, export |
+| `src/engine/` | Moteur : lecture du contenu des pages, polices, regroupement en paragraphes, réécriture, décalage de la suite, fusion, export |
 | `src/ui/` | Interface |
 | `src/static/` | Page, styles, manifeste, service worker, document d'exemple |
 | `fonts/` | Polices libres pour les caractères manquants et le texte ajouté |

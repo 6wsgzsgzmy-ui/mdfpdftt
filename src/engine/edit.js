@@ -2,6 +2,7 @@
 // est conservé à l'octet près. Le texte supprimé est réellement retiré du fichier.
 import { Dict, Name } from './lexer.js';
 import { FAMILY, faceId, similarFace } from './appfonts.js';
+import { addSteps, dropSteps, planShift } from './flow.js';
 import { bboxOf, pageGeometry } from './interpret.js';
 import { ALIGN, markerEnd, showTag, unitQuad } from './layout.js';
 import { rgbOf } from './color.js';
@@ -19,7 +20,7 @@ export class PageEdit {
   constructor(doc, page, it) {
     this.doc = doc; this.ctx = doc.ctx; this.page = page; this.it = it;
     this.patches = new Map(); this.resd = new Map(); this.tails = new Map(); this.done = new Set(); this.out = null;
-    this.dropped = new Map(); this.gone = new Map(); this.lost = new Map(); this.holes = new Map();
+    this.dropped = new Map(); this.gone = new Map(); this.lost = new Map(); this.holes = new Map(); this.fresh = new Map(); this.next = idsOf(it);
   }
 
   patch(c, start, end, data) {
@@ -237,8 +238,9 @@ function colorOps(col, st, c, stroke) {
 }
 
 /** Marque d'une ligne écrite par l'app (voir showTag). U nul : ligne sans identité, même à l'intérieur d'une autre marque. */
+const REST = { V: 0, K: 0, L: 0, R: 0, S: [] }; // rien de décalé
 const group = (ops) => `q\n/MDFbloc BMC\n${ops}EMC\nQ`; // tout ce que l'app écrit d'un coup
-const markOf = (t) => (t ? `/MDFtexte <</U ${t.U}${['P', 'E', 'B', 'A', 'W'].map((k) => (t[k] ? `/${k} ${fmt(t[k], 2)}` : '')).join('')}>> BDC\n` : '');
+const markOf = (t) => (t ? `/MDFtexte <</U ${t.U}${Array.from('PEBAWVKLR').map((k) => (t[k] ? `/${k} ${fmt(t[k], 2)}` : '')).join('')}${t.S && t.S.length ? `/S [${t.S.flat().map((v) => fmt(v, 2)).join(' ')}]` : ''}>> BDC\n` : '');
 /** Numéros encore libres sur la page. */
 function idsOf(it) { let n = 0; for (const sh of it.shows) { const t = showTag(sh); if (t) n = Math.max(n, t.U, t.B); } return () => ++n; }
 
@@ -342,21 +344,29 @@ function tagBox(L) {
   return !W ? null : A === 2 ? [m - W / 2, m + W / 2] : A === 3 ? [L.s1 - W, L.s1] : [L.s0, L.s0 + W];
 }
 
-/** Place où aligner une ligne seule : sa cellule de tableau, sinon la largeur du texte autour d'elle, sinon la page. */
-function roomOf({ it, lines: all, geom }, L) {
-  const { u, n } = L, lo = L.t - 0.2 * L.em, hi = L.t + 0.7 * L.em, mine = all.filter((o) => o.key === L.key);
+/** Place d'un texte sans retour automatique. in : où l'aligner (cellule, sinon largeur du texte de la page) ; out : jusqu'où il peut s'étendre. */
+function roomOf({ it, lines: all, geom }, lines) {
+  const { u, n, key, em } = lines[0], own = new Set(lines), L = { s0: Math.min(...lines.map((l) => l.s0)), s1: Math.max(...lines.map((l) => l.s1)) };
+  const lo = lines[lines.length - 1].t - 0.2 * em, hi = lines[0].t + 0.7 * em, mine = all.filter((o) => o.key === key);
   let a = -Infinity, b = Infinity, wa = null, wb = null;
-  for (const o of mine) if (o !== L && o.t - 0.2 * o.em < hi && o.t + 0.7 * o.em > lo) { if (o.s1 <= L.s0 + 1) a = Math.max(a, o.s1); else if (o.s0 >= L.s1 - 1) b = Math.min(b, o.s0); }
+  for (const o of mine) if (!own.has(o) && o.t - 0.2 * o.em < hi && o.t + 0.7 * o.em > lo) { if (o.s1 <= L.s0 + 1) a = Math.max(a, o.s1); else if (o.s0 >= L.s1 - 1) b = Math.min(b, o.s0); }
   for (const th of it.thin) {
     const ss = th.pts.map((p) => p[0] * u[0] + p[1] * u[1]), ts = th.pts.map((p) => p[0] * n[0] + p[1] * n[1]), s = (Math.min(...ss) + Math.max(...ss)) / 2;
     if (Math.max(...ss) - Math.min(...ss) > 4 || Math.min(...ts) > lo || Math.max(...ts) < hi) continue;
     if (s <= L.s0 + 1 && s >= a) a = wa = s; else if (s >= L.s1 - 1 && s <= b) b = wb = s;
   }
+  for (const p of it.paths) if (p.simple) { // cellule ou cadre dessiné par un rectangle
+    const ss = [[p.bbox[0], p.bbox[1]], [p.bbox[2], p.bbox[1]], [p.bbox[2], p.bbox[3]], [p.bbox[0], p.bbox[3]]].map((q) => q[0] * u[0] + q[1] * u[1]), ts = [[p.bbox[0], p.bbox[1]], [p.bbox[2], p.bbox[1]], [p.bbox[2], p.bbox[3]], [p.bbox[0], p.bbox[3]]].map((q) => q[0] * n[0] + q[1] * n[1]);
+    const l = Math.min(...ss), r = Math.max(...ss); if (l > L.s0 + 1 || r < L.s1 - 1 || Math.min(...ts) > lo || Math.max(...ts) < hi - 0.1 * em || r - l > 0.92 * (geom.w || 1e9)) continue;
+    if (l >= a) a = wa = l; if (r <= b) b = wb = r;
+  }
   const col = mine.filter((o) => o.s0 > a - 0.5 && o.s1 < b + 0.5), l = Math.min(...col.map((o) => o.s0)), r = Math.max(...col.map((o) => o.s1));
-  if (wa !== null && wa === a && wb !== null && wb === b) { const pad = Math.max(2, Math.min(12, l - a, b - r)); return [a + pad, b - pad]; }
-  if (r - l > L.s1 - L.s0 + 1 || a > -Infinity || b < Infinity) return [l, r];
-  const e = [[geom.box[0], geom.box[1]], [geom.box[2], geom.box[1]], [geom.box[2], geom.box[3]], [geom.box[0], geom.box[3]]].map(([x, y]) => x * u[0] + y * u[1]), m = Math.min(56, Math.max(14, L.s0 - Math.min(...e)));
-  return [Math.min(...e) + m, Math.max(...e) - m];
+  const e = [[geom.box[0], geom.box[1]], [geom.box[2], geom.box[1]], [geom.box[2], geom.box[3]], [geom.box[0], geom.box[3]]].map(([x, y]) => x * u[0] + y * u[1]), p0 = Math.min(...e), p1 = Math.max(...e);
+  // Marges supposées égales de part et d'autre de la page ; à côté d'un filet ou d'un autre texte, on s'arrête avant
+  const all0 = Math.min(...mine.map((o) => o.s0)), all1 = Math.max(...mine.map((o) => o.s1)), m = Math.max(14, Math.min(all0 - p0, p1 - all1, 90));
+  const pad = wa !== null && wb !== null && wa === a && wb === b ? Math.max(2, Math.min(12, l - a, b - r)) : 0;
+  const out = [Math.min(L.s0, a === -Infinity ? p0 + m : a + (wa === a ? pad || 2 : 0.6 * em)), Math.max(L.s1, b === Infinity ? p1 - m : b - (wb === b ? pad || 2 : 0.6 * em))];
+  return { in: pad ? [a + pad, b - pad] : r - l > L.s1 - L.s0 + 1 || a > -Infinity || b < Infinity ? [l, r] : [p0 + m, p1 - m], out };
 }
 
 const poly = (pts) => pts.map(([x, y], i) => `${fmt(x, 3)} ${fmt(y, 3)} ${i ? 'l' : 'm'}`).join(' ') + ' h f';
@@ -367,6 +377,16 @@ const bar = (inv, u, n, a, b, y, h, rgb, line) => {
   return `${c} rg ` + poly([[a, y - h / 2], [b, y - h / 2], [b, y + h / 2], [a, y + h / 2]].map(P));
 };
 
+/** Nouvelle identité pour des lignes redessinées telles quelles : même découpage, même alignement, même largeur. */
+function tagsFor(edit, lines, B = 0) {
+  const ids = new Map();
+  return lines.map((L) => {
+    if (!ids.has(L.unit)) ids.set(L.unit, edit.next());
+    const A = Math.max(1, ALIGN.indexOf(L.unit.align)), b = L.unit.lines.length > 1 ? L.block.lines : null, R = b ? Math.max(...b.map((x) => x.s1)) : 0;
+    return { U: ids.get(L.unit), P: L.tag ? L.tag.P : 0, E: L.hyph || 0, B, A, W: L.tag ? L.tag.W : b ? R - (A === 2 || A === 3 ? Math.min(...b.map((x) => x.s0)) : L.s0) : 0 };
+  });
+}
+
 /** Redessine des lignes telles quelles, déplacées de (ds, dt) et/ou recolorées. tags : identité de chaque ligne, sinon la sienne. */
 function relocate(edit, it, lines, { ds = 0, dt = 0, color = null, tags = null } = {}) {
   const { u, n } = lines[0], set = new Set(), segs = [], bars = [];
@@ -374,7 +394,7 @@ function relocate(edit, it, lines, { ds = 0, dt = 0, color = null, tags = null }
   const memo = new Map();
   const tint = (st) => { if (!color) return st; let r = memo.get(st); if (!r) memo.set(st, (r = { ...st, color })); return r; };
   for (const [i, L] of lines.entries()) {
-    const runs = [...L.runs, ...L.shadows], mark = markOf(tags ? tags[i] : L.tag);
+    const runs = [...L.runs, ...L.shadows], mark = tags ? markOf(tags[i]) : edit.fresh.get(L) ?? markOf(L.tag);
     for (const r of runs) {
       let seg = null;
       for (const g of r.glyphs) {
@@ -397,38 +417,68 @@ function relocate(edit, it, lines, { ds = 0, dt = 0, color = null, tags = null }
   return top;
 }
 
-/** Le paragraphe a grandi de `grow` : décale le texte qui suit dans la colonne, tant qu'il le faut. */
-function pushDown(edit, model, lines, grow, extent) {
-  const { units, it, geom } = model, { u, n, key } = lines[0], mine = new Set(lines.map((l) => l.unit));
-  const last = lines[lines.length - 1], corners = [[geom.box[0], geom.box[1]], [geom.box[2], geom.box[1]], [geom.box[2], geom.box[3]], [geom.box[0], geom.box[3]]].map(([x, y]) => x * n[0] + y * n[1]);
-  const floor = Math.min(...corners) + 12;
-  const span = (U) => ({ a: Math.min(...U.lines.map((l) => l.s0)), b: Math.max(...U.lines.map((l) => l.s1)), top: U.lines[0].t, bot: U.lines[U.lines.length - 1].t, em: U.lines[0].em });
-  const rest = units.filter((U) => !mine.has(U) && U.lines[0].key === key).map((U) => ({ U, ...span(U) })).filter((x) => x.top < last.t - 0.3 * last.em).sort((x, y) => y.top - x.top);
-  const lead = Math.max(1.15 * last.em, grow > 0 && lines.length > 1 ? lines[0].t - lines[1].t : 0);
-  // Ce qui occupe déjà la place : { a, b, bot (ancien), shift }
-  const front = [{ a: extent.a, b: extent.b, bot: last.t, shift: grow, lead }], moves = [];
-  for (const x of rest) {
-    let need = 0;
-    for (const f of front) {
-      if (Math.min(f.b, x.b) - Math.max(f.a, x.a) < 0.1 * Math.min(f.b - f.a, x.b - x.a)) continue;
-      const gap = f.bot - x.top, keep = Math.min(gap, 1.35 * Math.max(f.lead, 1.1 * x.em));
-      need = Math.max(need, f.shift - (gap - keep));
-    }
-    if (need > 0.4) {
-      if (x.bot - need < floor) return { ok: false };
-      moves.push({ lines: x.U.lines, shift: need });
-      front.push({ a: x.a, b: x.b, bot: x.bot, shift: need, lead: 1.15 * x.em });
-    } else if (x.top < last.t - grow - 40 * last.em) break;
+/** Applique une transformation de la page à un tracé ou à une image déjà présents. Renvoie de quoi le faire, ou null si un détourage gêne. */
+function transformer(edit, x, D, box) {
+  const c = x.ctx, g = x.gs || x, lv = soleLevel(x), C = lv ? lv.saved.ctm : g.ctm, inv = invert(C), clip = lv ? lv.saved.clip : g.clip;
+  if (!inv || x.fixed || (!lv && x.clips)) return null;
+  const to = bboxOf([[box[0], box[1]], [box[2], box[1]], [box[2], box[3]], [box[0], box[3]]].map(([p, q]) => apply(D, p, q)));
+  if (clip && !(to[0] >= clip[0] - 1 && to[1] >= clip[1] - 1 && to[2] <= clip[2] + 1 && to[3] <= clip[3] + 1)) return null;
+  const M = fmtM(mul(mul(C, D), inv));
+  return () => { if (lv) edit.patch(c, lv.bodyStart, lv.bodyStart, ` ${M} cm `); else { edit.patch(c, x.start, x.start, `q ${M} cm `); edit.patch(c, x.end, x.end, ' Q'); } };
+}
+
+/**
+ * Le bloc a grandi de `grow` : ce qui suit descend d'un seul tenant (textes, images, filets), et sa cellule ou son cadre s'allonge.
+ * Avec une valeur négative, la suite remonte d'autant. V : vide laissé plus tôt sous le bloc. Renvoie null si la place manque.
+ */
+function pushDown(edit, model, lines, grow, ext, note) {
+  const { units, it, geom } = model, { u, n } = lines[0], mine = new Set(lines.map((l) => l.unit)), last = lines[lines.length - 1];
+  const span = (pts) => { const s = pts.map((p) => p[0] * u[0] + p[1] * u[1]), t = pts.map((p) => p[0] * n[0] + p[1] * n[1]); return { a: Math.min(...s), b: Math.max(...s), top: Math.max(...t), bot: Math.min(...t) }; };
+  const four = (b) => [[b[0], b[1]], [b[2], b[1]], [b[2], b[3]], [b[0], b[3]]];
+  const page = span(four(geom.box)), E = { a: Math.min(...lines.map((l) => l.s0)), b: Math.max(...lines.map((l) => l.s1)), bot: last.t - 0.22 * last.em };
+  const items = [], deco = new Set(), pad = (x) => ({ a: x.a - 0.3, b: x.b + 0.3, top: x.top + 0.3, bot: x.bot - 0.3 });
+  for (const U of units) for (const L of U.lines) for (const d of decorations(it, L)) deco.add(d.thin); // les soulignements suivent leur texte
+  // En mode « Ligne », la fin du paragraphe descend aussi
+  const texts = units.filter((U) => !mine.has(U)).concat([...mine].map((U) => ({ lines: U.lines.filter((l) => !lines.includes(l) && l.t < last.t) })).filter((U) => U.lines.length));
+  const pageNo = (U) => U.lines.length === 1 && /^\W*(?:(?:page|p\.)\s*)?\d{1,4}(?:\s*(?:\/|sur|of|de)\s*\d{1,4})?\W*$/i.test(U.lines[0].text);
+  for (const U of texts) items.push({ U, text: true, foot: pageNo(U), ...span(U.lines.flatMap((L) => [[L.s0, L.t - 0.22 * L.em], [L.s1, L.t - 0.22 * L.em], [L.s0, L.t + 0.72 * L.em], [L.s1, L.t + 0.72 * L.em]].map(([p, q]) => [p * L.u[0] + q * L.n[0], p * L.u[1] + q * L.n[1]]))) });
+  for (const p of it.paths) if (!deco.has(p)) { const w = p.painted === 'fill' ? 0 : p.gs.lw * Math.sqrt(Math.abs(p.gs.ctm[0] * p.gs.ctm[3] - p.gs.ctm[1] * p.gs.ctm[2])) / 2 || 0, b = p.bbox; items.push({ op: p, box: b, simple: p.simple, ...pad(span(four([b[0] - w, b[1] - w, b[2] + w, b[3] + w]))) }); }
+  let photo = false;
+  for (const im of it.images) if (!im.hidden) {
+    const q = bboxOf(im.quad), b = im.clip ? [Math.max(q[0], im.clip[0]), Math.max(q[1], im.clip[1]), Math.min(q[2], im.clip[2]), Math.min(q[3], im.clip[3])] : q; if (b[2] <= b[0] || b[3] <= b[1]) continue;
+    if ((b[2] - b[0]) * (b[3] - b[1]) > 0.8 * (geom.box[2] - geom.box[0]) * (geom.box[3] - geom.box[1])) photo = true;
+    items.push({ op: im, box: b, ...pad(span(four(b))) });
   }
-  if (!moves.length) return { ok: last.t - grow > floor - 6 };
-  // Images et filets situés dans la zone décalée : on ne touche à rien, la mise en page est trop riche.
-  const lo = Math.min(...moves.map((m) => m.lines[m.lines.length - 1].t - m.shift)), hi = last.t - 0.3 * last.em, a = Math.min(...front.map((f) => f.a)), b = Math.max(...front.map((f) => f.b));
-  const hit = (pts) => { const ss = pts.map((p) => p[0] * u[0] + p[1] * u[1]), ts = pts.map((p) => p[0] * n[0] + p[1] * n[1]); return Math.max(...ss) > a && Math.min(...ss) < b && Math.max(...ts) < hi + 0.5 * last.em && Math.max(...ts) > lo && Math.max(...ts) - Math.min(...ts) < 0.9 * (Math.max(...corners) - Math.min(...corners)); };
-  const deco = new Set(); for (const m of moves) for (const L of m.lines) for (const d of decorations(it, L)) deco.add(d.thin);
-  for (const L of lines) for (const d of decorations(it, L)) deco.add(d.thin);
-  if (it.images.some((i) => !i.hidden && hit(i.quad)) || it.shapes.some((q) => hit(q)) || it.thin.some((t) => !deco.has(t) && hit(t.pts))) return { ok: false };
-  for (const m of moves) { relocate(edit, it, m.lines, { dt: -m.shift }); shiftLinks(edit, m.lines, -m.shift * n[0], -m.shift * n[1]); }
-  return { ok: true, moved: moves.length };
+  if (grow > 0 && note.V > 0) {
+    const near = Math.max(-Infinity, ...items.filter((x) => x.top <= E.bot + 2 && Math.min(x.b, ext.b) > Math.max(x.a, ext.a)).map((x) => x.top));
+    const used = Math.max(0, Math.min(note.V, grow, E.bot - near - 4)); E.bot -= used; grow -= used; if (grow < 0.4) return { how: { ...REST } };
+  }
+  const plan = planShift(items, E, grow, page, last.em, note); if (!plan) return null;
+  const low0 = last.t - 0.22 * last.em - E.bot; for (const w of plan.how.S) if (w[1]) w[1] += low0; // profondeurs comptées depuis le vrai bas du bloc
+  if (!plan.moves.length && !plan.stretch.length) return plan;
+  // Page numérisée : rien ne doit glisser par rapport à l'image de fond
+  if (it.crowded || (photo && !units.some((U) => !U.invisible && !U.lines[0].tag))) return null;
+  const shift = (v) => [-v * n[0], -v * n[1]], todo = [];
+  for (const [x, v] of plan.moves) if (x.op) { const [dx, dy] = shift(v), f = transformer(edit, x.op, [1, 0, 0, 1, dx, dy], x.box); if (!f) return null; todo.push(f); }
+  for (const [x, v] of plan.stretch) {
+    const h = x.top - x.bot - 0.6, k = v / Math.max(h, 0.5), t0 = x.top - 0.3, D = [1 + k * n[0] * n[0], k * n[0] * n[1], k * n[0] * n[1], 1 + k * n[1] * n[1], -k * n[0] * t0, -k * n[1] * t0], f = transformer(edit, x.op, D, x.box);
+    if (!f) return null; todo.push(f);
+  }
+  // Champs et annotations dans la zone qui bouge : leur place est notée ailleurs dans le fichier, on n'y touche pas
+  const low = Math.min(...plan.moves.map(([x]) => x.bot)), an = get(edit.ctx, edit.page, 'Annots');
+  if (plan.moves.length && an instanceof PDFArray) for (let i = 0; i < an.size(); i++) {
+    const d = deref(edit.ctx, an.get(i)); if (!(d instanceof PDFDict) || /^(Link|Popup)$/.test(nameOf(get(edit.ctx, d, 'Subtype')) || '')) continue;
+    const r = numsOf(edit.ctx, get(edit.ctx, d, 'Rect')); if (!r || r.length < 4) continue;
+    const q = span(four(r)), m = (q.top + q.bot) / 2; if (m < E.bot && m > low - 20) return null;
+  }
+  for (const [x, v] of plan.moves) {
+    const [dx, dy] = shift(v);
+    if (x.U) { const l = x.U.lines[0]; relocate(edit, it, x.U.lines, { ds: dx * l.u[0] + dy * l.u[1], dt: dx * l.n[0] + dy * l.n[1], tags: x.U.quad && !l.tag ? tagsFor(edit, x.U.lines) : null }); shiftLinks(edit, x.U.lines, dx, dy); } else for (const l of pageLinks(edit)) {
+      const cx = (l.r[0] + l.r[2]) / 2, cy = (l.r[1] + l.r[3]) / 2, b = x.box; if (!l.boxes && cx > b[0] && cx < b[2] && cy > b[1] && cy < b[3]) l.boxes = [[l.r[0] + dx, l.r[1] + dy, l.r[2] + dx, l.r[3] + dy]];
+    }
+  }
+  for (const f of todo) f();
+  return plan;
 }
 
 /**
@@ -475,18 +525,12 @@ export async function editText(doc, page, model, lines, o) {
   if (o.text === undefined) { map = txt.map((_, i) => i); prefix = suffix = txt.length; } else ({ txt, map, prefix, suffix } = matchText(old, txt));
   if (!removeAll && prefix === txt.length && txt.length === old.length && !restyled && !cosmetic && !realigned) return null;
 
-  const next = idsOf(it), tagged = lines.some((L) => L.tag);
+  const { next } = edit, tagged = lines.some((L) => L.tag);
   const reflow = o.text !== undefined || restyled || realigned;
   if (!reflow && !o.scan) {
     let tags = null;
-    if (moved) { // un texte déplacé forme un bloc à part, avec le même découpage
-      const B = next(), ids = new Map();
-      tags = lines.map((L) => {
-        if (!ids.has(L.unit)) ids.set(L.unit, next());
-        const A = Math.max(1, ALIGN.indexOf(L.unit.align)), b = L.unit.lines.length > 1 ? L.block.lines : null, R = b ? Math.max(...b.map((x) => x.s1)) : 0;
-        return { U: ids.get(L.unit), P: L.tag ? L.tag.P : 0, E: L.hyph || 0, B, A, W: L.tag ? L.tag.W : b ? R - (A === 2 || A === 3 ? Math.min(...b.map((x) => x.s0)) : L.s0) : 0 };
-      });
-    } else if (tagged) tags = lines.map((L) => L.tag || { U: 0 });
+    if (moved) tags = tagsFor(edit, lines, next()); // un texte déplacé forme un bloc à part, avec le même découpage
+    else if (tagged) tags = lines.map((L) => L.tag || { U: 0 });
     const top = relocate(edit, it, lines, { ds, dt, color: o.color, tags });
     if (moved) { shiftLinks(edit, lines, dx, dy); commitLinks(edit); }
     return { page: edit.finish(), anchor: top, report };
@@ -513,6 +557,9 @@ export async function editText(doc, page, model, lines, o) {
     return r;
   };
   const styleOfOld = (i) => { for (let d = 0; d < old.length; d++) for (const j of [i - d, i + d]) { const e = old[j]; if (e && (e.g || e.after)) return { st: styleOf((e.g || e.after).show), e }; } return null; };
+  // Mots ajoutés à part : le style courant du texte, pas celui d'un exposant ou d'un lien voisin
+  const plain = (e) => e && e.g && e.ch !== ' ' && e.g.em > 0.85 * lines[e.line].em && !(e.links && e.links.length) && !(e.deco && e.deco.length);
+  const plainNear = (i) => { for (let d = 0; d < old.length; d++) for (const k of [i - d, i + d]) if (plain(old[k])) return { st: styleOf(old[k].g.show), e: old[k] }; return null; };
   const src = new Array(txt.length);
   {
     let j = 0;
@@ -531,6 +578,8 @@ export async function editText(doc, page, model, lines, o) {
           const glued = j > 0 && txt[j - 1] !== ' ' && txt[j - 1] !== '\n' && txt[j] !== ' ';
           const right = j1 < txt.length && txt[j1] !== ' ' && txt[j1] !== '\n' && txt[j1 - 1] !== ' ';
           s = !glued && right && ob < old.length ? styleOfOld(ob) : oa > 0 ? styleOfOld(oa - 1) : styleOfOld(ob < old.length ? ob : 0);
+          const gap = (a, b) => txt.slice(a, b).some((c) => c === ' ' || c === '\n');
+          if (ob === oa && s && !plain(s.e) && (!j || gap(j - 1, q + 1)) && (j1 === txt.length || gap(q, j1 + 1))) s = plainNear(Math.max(0, oa - 1)) || s;
         }
         src[q] = s;
       }
@@ -639,15 +688,14 @@ export async function editText(doc, page, model, lines, o) {
   let first = lines[0].s0, contLeft = cont.length ? med(cont) : lines.length > 1 ? med(lines.slice(1).map((l) => l.s0)) : bullet ?? first;
   const bl = lines.length > 1 && block ? block.lines : lines, part = lines.length < lines[0].unit.lines.length;
   let boxL = Math.min(...lines.map((l) => l.s0)), boxR = lines.length > 1 ? Math.max(...bl.map((l) => l.s1)) : lines[0].s1;
+  const room = roomOf(model, lines);
   const noted = part ? [] : lines.map(tagBox).filter(Boolean); let known = noted.length === lines.length;
   if (known) { boxL = Math.min(...noted.map((b) => b[0])); boxR = Math.max(...noted.map((b) => b[1])); }
   else if (realigned && lines.length === 1 && !part) { // ligne seule : alignée dans sa cellule ou dans la colonne
-    [boxL, boxR] = roomOf(model, lines[0]); known = true; if (align === 'left') first = contLeft = boxL;
+    [boxL, boxR] = room.in; known = true; if (align === 'left') first = contLeft = boxL;
   }
-  const corners = [[geom.box[0], geom.box[1]], [geom.box[2], geom.box[1]], [geom.box[2], geom.box[3]], [geom.box[0], geom.box[3]]].map(([x, y]) => x * u[0] + y * u[1]);
-  const pl = Math.min(...corners), pr = Math.max(...corners), mR = Math.max(6, Math.min(28, pr - boxR)), mL = Math.max(6, Math.min(28, boxL - pl));
   const cen = !known && lines.length > 1 && align === 'center' && !o.align ? med(bl.map((l) => (l.s0 + l.s1) / 2)) : (boxL + boxR) / 2;
-  // Sans retour automatique (ligne seule, adresse, liste), la ligne peut s'étendre jusqu'à la marge de la page
+  // Sans retour automatique (ligne seule, adresse, liste), la ligne peut s'étendre jusqu'à la marge ou au texte voisin
   const single = !known && !lines.some((l, i) => l.soft && i < lines.length - 1);
   const flush = realigned && (o.autoAlign === 'center' || o.autoAlign === 'right'); // plus de décalage propre à chaque ligne
   const leftOf = (i, paraStart, atom) => {
@@ -658,9 +706,9 @@ export async function editText(doc, page, model, lines, o) {
     return e && atom.i0 === startOf[e.line] ? lines[e.line].s0 : contLeft;
   };
   const widthMax = (x0) => {
-    if (align === 'center') return single ? 2 * Math.min(cen - pl - mL, pr - mR - cen) : Math.max(boxR - boxL, 4);
-    if (align === 'right') return single ? boxR - pl - mL : boxR - boxL;
-    return (single ? Math.max(boxR, pr - mR) : boxR) - x0 + 0.02 * lines[0].em * k;
+    if (align === 'center') return single ? Math.max(boxR - boxL, 2 * Math.min(cen - room.out[0], room.out[1] - cen)) : Math.max(boxR - boxL, 4);
+    if (align === 'right') return boxR - (single ? room.out[0] : boxL);
+    return (single ? Math.max(boxR, room.out[1]) : boxR) - x0 + 0.02 * lines[0].em * k;
   };
 
   // Lignes hors de la partie modifiée : même découpage ; inutile de les réécrire si leur aspect ne change pas
@@ -722,7 +770,7 @@ export async function editText(doc, page, model, lines, o) {
 
   // --- identité : un bloc modifié reste un seul bloc, distinct de ses voisins, avec son alignement et sa largeur
   const A = ALIGN.indexOf(align), wrapped = known || !single || plan.some((p) => p.atoms && !p.hard);
-  const noteOf = (p, x0) => markOf(p.tag && { ...p.tag, E: p.E || 0, A, W: wrapped && !part ? (A === 2 || A === 3 ? widthMax(0) : widthMax(0) - x0 - 0.02 * lines[0].em * k) : p.tag.W });
+  const noteOf = (p, x0) => p.tag && { ...p.tag, E: p.E || 0, A, W: wrapped && !part ? (A === 2 || A === 3 ? widthMax(0) : widthMax(0) - x0 - 0.02 * lines[0].em * k) : p.tag.W, ...REST };
   {
     const unit = lines[0].unit, t0 = lines[0].tag, solo = lines.every((L) => L.unit === unit), groups = [], still = [];
     for (const p of plan) { if (p.para || !groups.length) groups.push([]); groups[groups.length - 1].push(p); }
@@ -740,7 +788,8 @@ export async function editText(doc, page, model, lines, o) {
       const at = unit.lines.indexOf(lines[0]), last = groups.length ? groups[groups.length - 1][0].tag : null;
       if (last) unit.lines.forEach((L, i) => { if (!lines.includes(L)) still.push([L, { E: L.hyph, tag: i < at ? groups[0][0].tag : last }]); });
     }
-    if (still.length && !edit.markLines(still.map(([L, p]) => [L, noteOf(p, L.s0)]))) for (const p of plan) p.tag = tagged ? { U: 0 } : null;
+    const notes = still.map(([L, p]) => [L, markOf(noteOf(p, L.s0))]);
+    if (still.length && !edit.markLines(notes)) for (const p of plan) p.tag = tagged ? { U: 0 } : null; else edit.fresh = new Map(notes);
   }
 
   // --- ce qui disparaît, ce qui se redessine
@@ -757,7 +806,7 @@ export async function editText(doc, page, model, lines, o) {
   edit.removeGlyphs(gone);
   for (const d of decoGone) edit.removeThin(d.thin);
 
-  const segs = [], polys = []; let top = null, box = null;
+  const segs = [], polys = [], reach = [Infinity, -Infinity]; let top = null, box = null;
   const grow = (s, t) => { const x = s * u[0] + t * n[0], y = s * u[1] + t * n[1]; box = box ? [Math.min(box[0], x), Math.min(box[1], y), Math.max(box[2], x), Math.max(box[3], y)] : [x, y, x, y]; };
   const lineT = (i) => dt + (k !== 1 ? lines[0].t - i * lead * k : i < lines.length ? lines[i].t : lines[lines.length - 1].t - (i - lines.length + 1) * lead);
   const drawLine = (list, x0, t, L0, mark) => {
@@ -776,7 +825,7 @@ export async function editText(doc, page, model, lines, o) {
         if (!top) top = { x: g.s * u[0] + g.t * n[0], y: g.s * u[1] + g.t * n[1] };
       }
     }
-    const em = Math.max(...list.map((a) => (a.st ? a.st.em : 0)), 1);
+    const em = Math.max(...list.map((a) => (a.st ? a.st.em : 0)), 1); reach[0] = Math.min(reach[0], x0); reach[1] = Math.max(reach[1], x1);
     grow(x0 - 0.05 * em, t - 0.25 * em); grow(x1 + 0.05 * em, t + 0.85 * em);
     for (const l of touched) { // nouvelle étendue de chaque lien sur cette ligne
       const on = placed.filter(([a]) => (a.links || []).includes(l)), vis_ = on.filter(([a]) => !a.space); if (!vis_.length) continue;
@@ -840,6 +889,25 @@ export async function editText(doc, page, model, lines, o) {
       cover += poly(pts) + '\n';
     }
   }
+  // Hauteur gagnée : le vide laissé plus tôt sert d'abord, puis la suite descend. Hauteur perdue : la suite remonte de ce dont on l'avait poussée.
+  const used = plan.filter((p) => p.keep || p.from !== undefined || p.atoms.length), lastI = used.length ? Math.max(...used.map((p) => p.i)) : 0;
+  const grown = removeAll ? 0 : lines[lines.length - 1].t - (lineT(lastI) - dt), whole = !part && lines.every((L) => L.unit === lines[0].unit), z = (whole && lines[lines.length - 1].tag) || {};
+  let note = Object.fromEntries(Object.keys(REST).map((q) => [q, z[q] || REST[q]]));
+  if (Math.abs(grown) > 0.3 * lines[0].em && !moved && !o.scan) {
+    const ext = { a: Math.min(reach[0], ...lines.map((l) => l.s0)), b: Math.max(reach[1], ...lines.map((l) => l.s1)) };
+    if (grown > 0) {
+      const r = pushDown(edit, model, lines, grown, ext, note), w = r ? r.how : REST, v = w.S.length ? w.S[0][0] : 0; if (!r) report.overflow = true;
+      note.V += v - grown;
+      if (v) { const same = note.S.length && ['K', 'L', 'R'].every((q) => Math.abs(note[q] - w[q]) < 1), S = addSteps(same ? note.S : [], w.S, grown); note = { ...w, V: note.V, S: S.length > 5 ? [] : S }; }
+    } else {
+      let s = -grown; if (note.V < 0) { const c = Math.min(s, -note.V); note.V += c; s -= c; }
+      const back = note.S.length ? Math.min(s, note.S[0][0]) : 0;
+      if (back > 0.4 && pushDown(edit, model, lines, -back, ext, note)) { s -= back; note.S = dropSteps(note.S, back, -grown); if (!note.S.length) note = { ...REST, V: note.V }; }
+      note.V += s; if (Math.abs(note.V) < 0.1) note.V = 0;
+    }
+  }
+  for (const sg of segs) sg.mark = markOf(sg.mark && (whole ? { ...sg.mark, ...note } : sg.mark));
+
   if (segs.length || cover) {
     const tg = o.scan ? { c: it.root, pos: null, gs: { ctm: IDENT, clip: null, ca: 1 } } : edit.target(anchor, box, lines[0].em * k);
     const inv = invert(tg.gs.ctm);
@@ -855,16 +923,12 @@ export async function editText(doc, page, model, lines, o) {
     if (segs.length) out += emitSegments(edit, tg, segs, u, n);
     edit.put(tg, group(out));
   }
+  // Contour du bloc tel qu'il vient d'être mis en lignes, pour l'aperçu
+  const still = plan.filter((p) => p.keep).map((p) => lines[p.from]), sa = Math.min(reach[0], ...still.map((l) => l.s0)), sb = Math.max(reach[1], ...still.map((l) => l.s1)), ta = lineT(0) + 0.82 * lines[0].em * k, tb = lineT(lastI) - 0.24 * lines[0].em * k;
+  const frame = removeAll ? null : [[sa, ta], [sb, ta], [sb, tb], [sa, tb]].map(([s, t]) => [s * u[0] + t * n[0], s * u[1] + t * n[1]]);
   if (o.text !== undefined) for (const l of touched) if (l.boxes.length && !l.kept) { const t = newTarget(edit.ctx, l.d, was.get(l), l.now || ''); if (t) { l.uri = t; report.link = t.replace(/^(mailto|tel):/i, ''); } }
-  // Le texte prend plus de place qu'avant : la suite de la colonne se décale si elle le peut
-  const used = plan.filter((p) => p.keep || p.from !== undefined || p.atoms.length), lastI = used.length ? Math.max(...used.map((p) => p.i)) : 0;
-  const longer = removeAll ? 0 : lines[lines.length - 1].t - (lineT(lastI) - dt);
-  if (longer > 0.3 * lines[0].em && !ds && !dt && !o.scan) {
-    const r = pushDown(edit, model, lines, longer, { a: boxL, b: Math.max(boxR, boxL + 1) });
-    if (!r.ok) report.overflow = true;
-  }
   commitLinks(edit);
-  return { page: edit.finish(), anchor: top, report };
+  return { page: edit.finish(), anchor: top, report, frame };
 }
 
 const g0nat = (g) => g.nat + g.show.Tc * g.show.Tz * Math.hypot(g.show.lin[0], g.show.lin[1]);

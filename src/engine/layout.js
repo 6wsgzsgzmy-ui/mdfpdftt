@@ -12,7 +12,8 @@ const RTL = /[\u0590-\u08ff\ufb1d-\ufdff\ufe70-\ufefc]/;
 /**
  * Marque laissée par l'app autour des lignes qu'elle écrit, pour retrouver ensuite le même bloc sans deviner.
  * U : bloc, P : paragraphe du bloc, E : fin de ligne (1 mot coupé, 2 trait d'union), B : textes déplacés ensemble,
- * A : alignement, W : largeur disponible (depuis le début de la ligne, ou totale si le texte est centré ou à droite).
+ * A : alignement, W : largeur disponible (depuis le début de la ligne, ou totale si le texte est centré ou à droite),
+ * V : vide laissé dessous quand le bloc a raccourci, S : ce dont il a fait descendre la suite, et comment (K, L, R, S : voir planShift).
  */
 export const ALIGN = ['', 'left', 'center', 'right', 'justify'];
 export function showTag(sh) {
@@ -23,7 +24,7 @@ export function showTag(sh) {
       const p = ms[i].prop;
       if (ms[i].tag !== 'MDFtexte' || !(p instanceof Dict)) continue;
       const v = (k) => (typeof p.get(k) === 'number' ? p.get(k) : 0);
-      if (v('U')) sh.tag = { U: v('U'), P: v('P'), E: v('E'), B: v('B'), A: v('A'), W: v('W') };
+      if (v('U')) { sh.tag = { S: [] }; for (const k of 'UPEBAWVKLR') sh.tag[k] = v(k); const S = p.get('S'); if (Array.isArray(S)) for (let j = 0; j + 1 < S.length; j += 2) sh.tag.S.push([S[j], S[j + 1]]); }
       break;
     }
   }
