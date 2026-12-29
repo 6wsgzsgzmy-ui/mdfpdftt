@@ -2,7 +2,7 @@
 import { PDFContext, readPdf } from './pdflib.js';
 import {
   N, PDFArray, PDFBool, PDFDict, PDFHexString, PDFName, PDFNull, PDFNumber, PDFRawStream, PDFRef, PDFStream, PDFString,
-  deref, get, nameOf, numOf, numsOf, raw, textOf,
+  deref, get, nameOf, numOf, raw, textOf,
 } from './obj.js';
 import { Interpreter, hiddenLayers, pageGeometry } from './interpret.js';
 import { buildLayout } from './layout.js';
@@ -370,4 +370,3 @@ function mergeOutlines(src, dst, cp, title, page) {
   o.set(N('Last'), item); o.set(N('Count'), PDFNumber.of(Math.abs(numOf(get(ctx, o, 'Count'), 0)) + 1));
 }
 
-export { numsOf };

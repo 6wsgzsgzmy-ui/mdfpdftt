@@ -1,8 +1,8 @@
 // Annotations (texte ajouté avec « Annoter » d'iOS, traits, tampons…) et champs de formulaire.
-import { FAMILY, faceId, matchFamily } from './appfonts.js';
+import { faceId, matchFamily } from './appfonts.js';
 import { hexOf, toRgb } from './color.js';
 import {
-  N, PDFArray, PDFBool, PDFDict, PDFHexString, PDFName, PDFRef, apply, deref, fmt, get, nameOf, numOf, numsOf, pdfName, raw, textOf,
+  N, PDFArray, PDFBool, PDFDict, PDFHexString, PDFRef, apply, deref, fmt, get, nameOf, numOf, numsOf, pdfName, raw, textOf,
 } from './obj.js';
 
 const MARKS = new Set(['FreeText', 'Stamp', 'Ink', 'Square', 'Circle', 'Line', 'Polygon', 'PolyLine', 'Highlight', 'Underline', 'StrikeOut', 'Squiggly', 'Text', 'Caret']);
@@ -130,4 +130,3 @@ export async function fillField(doc, page, i, text) {
   if (af instanceof PDFDict && get(ctx, af, 'NeedAppearances') === PDFBool.True && raw(doc.root, 'AcroForm') instanceof PDFRef) { const n = af.clone(); n.delete(N('NeedAppearances')); objs.push([raw(doc.root, 'AcroForm'), af, n]); }
   return { objs, missing };
 }
-export { FAMILY, PDFName };

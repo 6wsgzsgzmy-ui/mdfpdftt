@@ -62,7 +62,7 @@ h1, h2, p, ul { margin: 0; padding: 0; }
 .scroll { flex: 1; min-height: 0; overflow-y: auto; -webkit-overflow-scrolling: touch; padding: calc(env(safe-area-inset-top) + 26px) max(20px, env(safe-area-inset-right)) 24px max(20px, env(safe-area-inset-left)); }
 .scroll > * { max-width: 620px; margin-inline: auto; }
 .home h1 { font: 400 40px/1.04 Garamond, "Iowan Old Style", Georgia, serif; letter-spacing: -.012em; text-wrap: balance; }
-.home.empty .scroll { display: flex; flex-direction: column; justify-content: flex-end; gap: 26px; padding-bottom: calc(26px + env(safe-area-inset-bottom)); }
+.home.empty .scroll { display: flex; flex-direction: column; gap: 26px; padding-bottom: calc(26px + env(safe-area-inset-bottom)); }
 .home.empty .scroll > * { width: 100%; margin-inline: auto; }
 .hero { margin-top: auto; }
 .hero h1 { font-size: clamp(46px, 14.5vw, 76px); line-height: .95; padding: 8px 10px 12px; margin-left: -10px; border-radius: 2px; caret-color: var(--crayon); cursor: text; overflow-wrap: anywhere; }
@@ -89,6 +89,7 @@ h1, h2, p, ul { margin: 0; padding: 0; }
 .stage { flex: 1; min-height: 0; position: relative; background: var(--table); }
 .table { position: absolute; inset: 0; overflow: auto; -webkit-overflow-scrolling: touch; touch-action: pan-x pan-y; overscroll-behavior: contain; outline: none; }
 .stack { padding: 12px 0 28px; will-change: transform; }
+.table, .flash, .sel { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
 .page { position: relative; margin: 0 auto 14px; background: #fff; box-shadow: 0 1px 2px rgb(10 40 60 / .28), 0 10px 26px -14px rgb(10 40 60 / .5); }
 .page canvas { position: absolute; display: block; }
 .page .base { inset: 0; width: 100%; height: 100%; opacity: 0; }
@@ -98,6 +99,8 @@ h1, h2, p, ul { margin: 0; padding: 0; }
 .count.on { opacity: 1; }
 .banner { display: flex; align-items: center; gap: 12px; justify-content: space-between; padding: 9px 16px; background: color-mix(in srgb, var(--crayon) 16%, var(--papier)); font-size: 15px; line-height: 1.3; z-index: 4; }
 .banner button { color: var(--bleu); font-weight: 650; min-height: 36px; flex: none; }
+.banner.hop { animation: hop .35s ease-out; }
+@keyframes hop { 40% { background: color-mix(in srgb, var(--crayon) 42%, var(--papier)); } }
 .editor.busy .bar .title span { opacity: .6; }
 
 /* Le crayon bleu */
@@ -143,21 +146,21 @@ h1, h2, p, ul { margin: 0; padding: 0; }
 .font { display: flex; align-items: center; gap: 6px; height: 42px; padding: 0 12px; border: 1px solid var(--filet); border-radius: 12px; background: var(--champ); white-space: nowrap; }
 .font span { max-width: 170px; overflow: hidden; text-overflow: ellipsis; }
 .seg { display: flex; padding: 2px; border-radius: 10px; background: color-mix(in srgb, var(--mine) 18%, transparent); }
-.seg button { min-height: 34px; padding: 0 11px; font-size: 14px; border-radius: 8px; }
+.seg button { min-height: 34px; white-space: nowrap; padding: 0 11px; font-size: 14px; border-radius: 8px; }
 .seg button[aria-pressed=true] { background: var(--champ); font-weight: 600; }
 
 /* Feuilles */
-dialog.sheet { position: fixed; inset: auto 0 0; width: 100%; max-width: 560px; max-height: min(88dvh, 860px); margin: 0 auto; padding: 0; border: 0; border-radius: 22px 22px 0 0; background: var(--papier); color: var(--encre); display: flex; flex-direction: column; animation: monte .22s ease-out; overflow: hidden; }
+dialog.sheet { position: fixed; inset: auto 0 var(--kbh, 0px); width: 100%; max-width: 560px; max-height: min(88dvh, 860px); margin: 0 auto; padding: 0; border: 0; border-radius: 22px 22px 0 0; background: var(--papier); color: var(--encre); display: flex; flex-direction: column; animation: monte .22s ease-out; overflow: hidden; }
 dialog.sheet.wide { max-width: 860px; height: min(92dvh, 1000px); max-height: none; }
 dialog.sheet.out { transition: transform .17s ease-in, opacity .17s; transform: translateY(40px); opacity: 0; }
 dialog::backdrop { background: rgb(8 24 34 / .45); }
 .sheet header { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 14px 4px 20px; }
 .sheet h2 { font-size: 18px; font-weight: 650; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.sheet .body { padding: 6px 20px calc(20px + env(safe-area-inset-bottom)); overflow-y: auto; display: flex; flex-direction: column; gap: 14px; flex: 1; min-height: 0; }
+.sheet .body { padding: 6px 20px calc(20px + env(safe-area-inset-bottom)); overflow-y: auto; display: flex; flex-direction: column; gap: 14px; flex: 1 1 auto; min-height: 0; } /* « auto » : WebKit réduirait sinon la feuille à son titre */
 .sheet form { display: grid; gap: 14px; }
 .field { display: grid; gap: 6px; font-size: 14px; color: var(--mine); }
 .field input { width: 100%; height: 50px; padding: 0 14px; border: 1px solid var(--filet); border-radius: 12px; background: var(--champ); color: var(--encre); font-size: 17px; }
-.rows { display: grid; }
+.rows { display: grid; flex: none; }
 .row { display: flex; align-items: center; gap: 14px; min-height: 52px; padding: 8px 2px; text-align: left; border-bottom: 1px solid var(--filet); font-size: 17px; }
 .row:last-child { border-bottom: 0; }
 .row .ic { color: var(--bleu); } .row .nm { flex: 1; font-size: 19px; }
@@ -196,11 +199,12 @@ dialog::backdrop { background: rgb(8 24 34 / .45); }
 .adders { display: grid; gap: 10px; }
 
 /* Message */
-#toast { position: fixed; left: 50%; bottom: calc(82px + env(safe-area-inset-bottom)); transform: translateX(-50%); width: max-content; max-width: min(560px, calc(100vw - 28px)); display: flex; align-items: center; gap: 14px; padding: 12px 16px; border-radius: 14px; background: light-dark(#14212b, #e7eef3); color: light-dark(#fff, #14212b); font-size: 15px; line-height: 1.3; z-index: 50; box-shadow: 0 12px 30px -8px rgb(5 20 30 / .6); animation: monte .18s ease-out; animation-name: apparait; }
+#toast { position: fixed; inset: auto auto 90px 50%; margin: 0; border: 0; transform: translateX(-50%); width: max-content; max-width: min(560px, calc(100vw - 28px)); display: flex; align-items: center; gap: 14px; padding: 12px 16px; border-radius: 14px; background: light-dark(#14212b, #e7eef3); color: light-dark(#fff, #14212b); font-size: 15px; line-height: 1.3; z-index: 50; box-shadow: 0 12px 30px -8px rgb(5 20 30 / .6); animation: monte .18s ease-out; animation-name: apparait; }
 @keyframes apparait { from { opacity: 0; } }
-#toast button { color: light-dark(#7fd4f5, #006d98); font-weight: 650; min-height: 32px; flex: none; }
+#toast { pointer-events: none; }
+#toast button { pointer-events: auto; color: light-dark(#7fd4f5, #006d98); font-weight: 650; min-height: 32px; flex: none; }
 
-@media (min-width: 760px) { .home h1 { font-size: 52px; } dialog.sheet { inset: 0; margin: auto; border-radius: 22px; height: fit-content; } }
+@media (min-width: 760px) { .home .scroll > h1 { font-size: 52px; } dialog.sheet { inset: 0; margin: auto; border-radius: 22px; height: fit-content; } }
 @media (max-height: 420px) { .hero h1 { font-size: 38px; } .tool { min-height: 46px; flex-direction: row; gap: 7px; } }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition: none !important; } .flash { opacity: .8; } .flash i { animation: none !important; } }
 .state a { display: inline-block; padding: 8px 0; }

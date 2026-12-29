@@ -28,19 +28,23 @@ export const icon = (n, size = 24) => h('svg', { viewBox: '0 0 24 24', width: si
 export const btn = (label, o = {}) => h('button', { type: 'button', class: o.class || 'btn', 'aria-label': o.aria, title: o.aria, disabled: o.disabled, on: { click: o.click } }, o.icon && icon(o.icon, o.size), label && h('span', {}, label));
 
 let toastTimer;
+export function hideToast() { const t = document.getElementById('toast'); clearTimeout(toastTimer); t.hidden = true; try { if (t.hidePopover) t.hidePopover(); } catch { /* déjà fermé */ } }
 /** Message bref en bas d'écran, avec une action facultative. */
 export function toast(msg, { action, run, ms = 4200, tone } = {}) {
   const t = document.getElementById('toast');
   clearTimeout(toastTimer);
-  t.replaceChildren(h('p', {}, msg), action ? h('button', { type: 'button', on: { click: () => { hide(); run(); } } }, action) : '');
+  t.replaceChildren(h('p', {}, msg), action ? h('button', { type: 'button', on: { click: () => { hideToast(); run(); } } }, action) : '');
+  // Au-dessus des boutons du bas, et par-dessus une éventuelle feuille ouverte
+  const bar = Array.from(document.querySelectorAll('.typer, .tools, .foot')).filter((e) => e.offsetParent !== null && e.offsetHeight).pop();
+  t.style.bottom = (bar ? Math.min(innerHeight * 0.6, innerHeight - bar.getBoundingClientRect().top) : 20) + 12 + 'px';
   t.dataset.tone = tone || ''; t.hidden = false;
-  const hide = () => { t.hidden = true; };
-  if (ms) toastTimer = setTimeout(hide, ms);
-  return hide;
+  if (t.showPopover) { try { t.hidePopover(); } catch { /* déjà fermé */ } try { t.showPopover(); } catch { /* affichage simple */ } }
+  if (ms) toastTimer = setTimeout(hideToast, ms);
 }
 
 /** Feuille modale. `build(close)` renvoie le contenu ; la promesse donne la valeur passée à close. */
 export function sheet(title, build, { cancel = 'Fermer', wide = false } = {}) {
+  hideToast();
   return new Promise((resolve) => {
     let done = false;
     const close = (v) => { if (done) return; done = true; dlg.classList.add('out'); const end = () => { dlg.close(); dlg.remove(); }; matchMedia('(prefers-reduced-motion: reduce)').matches ? end() : setTimeout(end, 170); resolve(v); };

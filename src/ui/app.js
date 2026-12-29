@@ -42,6 +42,7 @@ function fit() {
   const kb = typing && H < full - 120;
   document.documentElement.style.setProperty('--vh', H + 'px');
   document.documentElement.style.setProperty('--vt', (kb && vv ? vv.offsetTop : 0) + 'px');
+  document.documentElement.style.setProperty('--kbh', (vv ? Math.max(0, Math.round(innerHeight - vv.height - vv.offsetTop)) : 0) + 'px');
   document.documentElement.classList.toggle('kb', kb);
   if (!kb && (window.scrollY || (vv && vv.offsetTop && !typing))) window.scrollTo(0, 0);
 }

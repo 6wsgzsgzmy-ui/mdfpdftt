@@ -306,7 +306,10 @@ export function buildLayout(it, geom) {
       else if (justified && A.s1 > R - 0.7) soft = true;
       else if (b.align !== 'center' && b.align !== 'right' && A.s1 + sp + w <= Rcol) soft = false;
       else if (A.text.length >= 42 && width > 0.8 * W) soft = true;
-      A.soft = soft; A.hyph = hyph;
+      // Texte ajouté avec l'app : chaque paragraphe a son propre bloc BT…ET, aucune devinette
+      const tag = addedTag(A), mine = tag && addedTag(B) === tag;
+      if (mine) soft = A.glyphs[0].show.bt === B.glyphs[0].show.bt;
+      A.soft = soft; A.hyph = hyph && soft && !mine;
     }
     let cur = null;
     for (const [i, l] of L.entries()) {

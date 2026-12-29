@@ -1,5 +1,5 @@
 // Écran de modification : sélection au doigt, saisie du texte, images, caches, pages.
-import { btn, confirmSheet, h, icon, pickFiles, plural, sheet, toast } from './dom.js';
+import { askText, btn, h, hideToast, icon, pickFiles, sheet, toast } from './dom.js';
 import { call } from './engine.js';
 import { Viewer } from './viewer.js';
 import { FAMILIES } from '../engine/data/faces.js';
@@ -31,7 +31,7 @@ export class Editor {
     if (!o) { this.home(); return; }
     if (this.dead) return;
     this.password = o.password || this.password; this.locked = o.r.locked; this.pages = o.r.pages;
-    this.viewer = new Viewer(this.table, { onTap: (p, e) => this.tap(p, e), onSettle: (keys) => this.settled(keys), onPage: (k, n) => this.counter(k, n) });
+    this.viewer = new Viewer(this.table, { onTap: (p, e) => this.tap(p, e), onSettle: (keys) => this.settled(keys), onPage: (k, n) => this.counter(k, n), onView: () => { if (this.typer) this.preview(); } });
     this.viewer.setPages(this.pages); this.counter(0, this.pages.length); this.tools();
     if (this.locked) this.lockBanner();
     this.onHide = () => { if (document.visibilityState === 'hidden') this.flush(); };
@@ -94,7 +94,7 @@ export class Editor {
 
   say(text, action, run) { this.banner.hidden = !text; this.banner.replaceChildren(text ? h('span', {}, text) : '', action ? h('button', { type: 'button', on: { click: run } }, action) : ''); }
   lockBanner() { this.say('PDF protégé contre la modification par son auteur.', 'Déverrouiller', () => this.unlock()); }
-  guard() { if (this.locked) { this.lockBanner(); toast('Ce PDF est protégé contre la modification.', { action: 'Déverrouiller', run: () => this.unlock() }); } return this.locked; }
+  guard() { if (this.locked) { this.lockBanner(); this.banner.classList.remove('hop'); void this.banner.offsetWidth; this.banner.classList.add('hop'); } return this.locked; }
   async unlock() {
     const o = await withPassword(this.info.name, async (password) => {
       if (!password) throw Object.assign(new Error(), { code: 'protege' });
@@ -112,6 +112,9 @@ export class Editor {
     if (!m) { m = call('model', { key }).then((r) => ((m.v = r), r)); this.models.set(k, m); m.catch(() => this.models.delete(k)); if (this.models.size > 40) this.models.delete(this.models.keys().next().value); }
     return m;
   }
+
+  /** Modèle déjà reçu, sans attendre. */
+  known(key) { const p = this.viewer.get(key), m = p && this.models.get(key + ':' + p.rev); return (m && m.v) || null; }
 
   settled(keys) {
     if (this.locked || this.dead || !keys.length || this.typer) return;
@@ -150,10 +153,12 @@ export class Editor {
     if (this.mode === 'cover') return;
     if (!pt) { this.select(null); return; }
     if (this.guard()) return;
-    let m; try { m = await this.model(pt.key); } catch (err) { toast(explain(err)); return; }
-    if (!m || this.dead) return;
     const p = this.viewer.get(pt.key), tol = 9 / p.css, s = this.sel;
+    // Tout reste synchrone quand c'est possible : iOS n'ouvre le clavier que pendant le geste
     if (s && s.key === pt.key && s.kind === 'text' && inside(s.quad, pt.x, pt.y, tol)) { this.openTyper('text'); return; }
+    let m = this.known(pt.key);
+    if (!m) { try { m = await this.model(pt.key); } catch (err) { toast(explain(err)); return; } }
+    if (!m || this.dead) return;
     const hits = (l, t) => l.filter((u) => inside(u.quad, pt.x, pt.y, t)).sort((a, b) => area(a.quad) - area(b.quad));
     const an = hits(m.annots, 3 / p.css)[0];
     if (an && an.kind === 'check') { if (an.ro) toast('Cette case est en lecture seule.'); else this.run(pt.key, { type: 'check', annot: an.id }, 'Case à cocher'); return; }
@@ -298,8 +303,8 @@ export class Editor {
     this.startTyper({ key: s.key, unit: u, line: s.line || 0, view, orig: o, scopeV: wide ? 'block' : undefined });
     if (wide && view === 'text') this.setScope('block');
   }
-  async newText(pt) {
-    const m = await this.model(pt.key).catch(() => null); let near = null, bd = 1e9;
+  newText(pt) {
+    const m = this.known(pt.key); let near = null, bd = 1e9;
     if (m) for (const u of m.units) { if (u.scan) continue; const b = box(u.quad), d = Math.hypot(Math.max(b[0] - pt.x, 0, pt.x - b[2]), Math.max(b[1] - pt.y, 0, pt.y - b[3])); if (d < bd) { bd = d; near = u; } }
     const size = near ? Math.min(36, Math.max(6, near.size)) : 12;
     const light = near && /^#[c-f].[c-f].[c-f]./i.test(near.color);
@@ -308,14 +313,15 @@ export class Editor {
   }
 
   startTyper(t) {
+    hideToast();
     this.typer = t; t.cur = { ...t.orig }; this.viewer.frozen = true;
     const u = t.unit;
-    t.area = h('textarea', { rows: '3', 'aria-label': 'Texte', placeholder: 'Écrivez ici', autocapitalize: 'sentences', spellcheck: 'true', lang: 'fr' }); t.area.value = t.cur.text;
+    t.area = h('textarea', { rows: '1', 'aria-label': 'Texte', placeholder: 'Écrivez ici', autocapitalize: 'sentences', spellcheck: 'true', lang: 'fr' }); t.area.value = t.cur.text;
     t.note = h('p', { class: 'note', role: 'status' });
     t.row = h('div', { class: 'styles' });
     t.scope = h('div', { class: 'seg', role: 'group', 'aria-label': 'Portée', hidden: true });
     if (u && t.view === 'text' && (u.lines.length > 1 || u.block > 1) && !u.scan) {
-      const opts = u.lines.length > 1 ? [['unit', 'Paragraphe'], ['line', 'Cette ligne']] : [['unit', 'Cette ligne'], ['block', 'Tout le bloc']];
+      const opts = u.lines.length > 1 ? [['unit', 'Paragraphe'], ['line', 'Ligne']] : [['unit', 'Ligne'], ['block', 'Bloc']];
       t.scope.hidden = false;
       t.scope.append(...opts.map(([k, l]) => h('button', { type: 'button', 'data-k': k, 'aria-pressed': String(k === 'unit'), on: { click: () => this.setScope(k) } }, l)));
     }
@@ -323,7 +329,7 @@ export class Editor {
       h('div', { class: 'head' }, h('button', { type: 'button', class: 'link', on: { click: () => this.endTyper(false) } }, 'Annuler'), t.scope, h('button', { type: 'submit', class: 'link strong' }, 'OK')),
       t.view === 'text' && t.area, t.note, !t.field && t.row);
     this.el.append(t.el); this.el.classList.add('typing'); if (!t.field) this.styleRow(); this.tools();
-    if (t.field) { if (t.field.max) t.area.maxLength = t.field.max; if (!t.field.multi) { t.area.rows = 1; t.area.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); this.endTyper(true); } }); } }
+    if (t.field) { if (t.field.max) t.area.maxLength = t.field.max; if (!t.field.multi) { t.area.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); this.endTyper(true); } }); } }
     t.area.addEventListener('input', () => { t.cur.text = t.area.value; this.grow(); this.preview(); });
     if (t.view === 'text') { t.area.focus({ preventScroll: true }); t.area.setSelectionRange(t.area.value.length, t.area.value.length); this.grow(); }
     const q = u ? u.quad : t.field ? t.field.quad : rectQuad([t.at.x, t.at.y, t.at.x + 40, t.at.y + t.cur.size * 1.2]);
@@ -394,10 +400,11 @@ export class Editor {
     const t = this.typer; clearTimeout(t.pt);
     t.pt = setTimeout(async () => {
       if (t.busy) { t.again = true; return; }
-      const p = this.viewer.get(t.key), rg = p && this.viewer.region(p, 2.6e6); if (!rg) return;
+      const p = this.viewer.get(t.key), rg = p && this.viewer.region(p, 2.6e6); if (!rg) { if (p && this.typer === t) t.pt = setTimeout(() => this.preview(), 250); return; }
+      const op = this.buildOp();
+      if (!op && !(p.dinfo && p.keep) && rg.scale <= p.baseScale * 1.15) return; // rien à montrer de plus que la page
       t.busy = true;
       try {
-        const op = this.buildOp();
         const r = op ? await call('preview', { key: t.key, op, scale: rg.scale, rect: rg.rect }) : { image: await call('render', { key: t.key, scale: rg.scale, rect: rg.rect }) };
         if (this.typer !== t) return;
         if (r.image) { p.keep = true; this.viewer.putDetail(p, r.image, rg, 'aperçu'); }
@@ -495,7 +502,7 @@ export class Editor {
   }
   async rename() {
     if (this.typer) return;
-    const v = await (await import('./dom.js')).askText('Renommer', { label: 'Nom du document', value: this.info.name }); if (v && v.trim()) this.setName(cleanName(v));
+    const v = await askText('Renommer', { label: 'Nom du document', value: this.info.name }); if (v && v.trim()) this.setName(cleanName(v));
   }
   setName(n) { if (n === this.info.name) return; this.info.name = n; this.title.firstChild.textContent = n; store.save(this.info).catch(() => {}); }
 
@@ -542,4 +549,3 @@ function loadFace(f) {
   if (loaded.has(f.key)) return; loaded.add(f.key);
   const ff = new FontFace('mdf-' + f.key, `url(fonts/${f.faces.R.file})`); ff.load().then((x) => document.fonts.add(x)).catch(() => loaded.delete(f.key));
 }
-export { plural, confirmSheet };

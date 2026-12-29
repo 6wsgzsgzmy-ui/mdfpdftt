@@ -213,9 +213,10 @@ function colorOps(col, st, c, stroke) {
 /** Opérateurs dessinant des segments de glyphes positionnés en coordonnées de page. */
 function emitSegments(edit, t, segs, u, n) {
   const inv = invert(t.gs.ctm);
-  let s = 'q\nBT\n0 Tc 0 Tw 0 Ts\n', last = null, lastCol = null, lastFont = null;
+  let s = 'q\nBT\n0 Tc 0 Tw 0 Ts\n', last = null, lastCol = null, lastFont = null, para = segs[0].para;
   for (const sg of segs) {
     const st = sg.st;
+    if (sg.para !== para) { para = sg.para; s += 'ET\nBT\n'; } // un bloc par paragraphe
     if (st !== last) {
       const f = `${pdfName(edit.fontName(t.c, st))} ${fmt(st.size)} Tf ${fmt(st.Tz * 100, 3)} Tz ${st.Tr === 3 || st.Tr === 7 || st.Tr > 3 ? 0 : st.Tr} Tr`;
       if (f !== lastFont) { s += f + '\n'; lastFont = f; }
@@ -306,7 +307,7 @@ function relocate(edit, it, lines, { ds = 0, dt = 0, color = null } = {}) {
       for (const g of r.glyphs) {
         set.add(g); if (!anchor || g.show.id > anchor.id) anchor = g.show;
         const st = tint(styleOf(g.show)), t = g.t + dt;
-        if (!seg || seg.st !== st || Math.abs(seg.t - t) > 0.004 * st.em) { seg = { st, t, glyphs: [] }; segs.push(seg); }
+        if (!seg || seg.st !== st || Math.abs(seg.t - t) > 0.004 * st.em) { seg = { st, t, para: g.show.bt, glyphs: [] }; segs.push(seg); }
         seg.glyphs.push({ s: g.s + ds, t, bytes: g.show.font.bytesOf(g.g), w: g.nat });
       }
     }
@@ -561,12 +562,13 @@ export async function editText(doc, page, model, lines, o) {
     return (single ? Math.max(boxR, pr - mR) : boxR) - x0 + 0.02 * lines[0].em * k;
   };
 
+  const own = (lines[0].glyphs[0].show.marks || []).some((m) => m.tag === 'MDFtexte'); // texte ajouté avec l'app
   let plan = []; // { atoms, i (indice de ligne), hard, keep }
   if (removeAll) plan = [];
   else {
     // Les lignes situées avant la modification gardent leur découpage et leur place.
     let from = 0, line = 0;
-    if (!restyled && !(o.align && o.align !== o.autoAlign)) {
+    if (!restyled && !own && !(o.align && o.align !== o.autoAlign)) {
       const pOld = Math.min(prefix, old.length - 1);
       let lp = lines.length - 1; while (lp > 0 && startOf[lp] > pOld) lp--;
       if (prefix >= old.length) lp = lines.length - 1;
@@ -587,7 +589,7 @@ export async function editText(doc, page, model, lines, o) {
     while (q < atoms.length) {
       // Rattrapage : la suite est identique et commence une ancienne ligne -> on garde ses coupures
       const a = atoms[q];
-      if (!cur.length && q > from && !restyled && a.i0 >= 0 && a.j >= sfx && !a.nl) {
+      if (!cur.length && q > from && !restyled && !own && a.i0 >= 0 && a.j >= sfx && !a.nl) {
         const ol = startOf.indexOf(a.i0);
         if (ol > 0 && atoms.slice(q).every((x) => !x.conv)) {
           const shift = plan.length - ol;
@@ -628,7 +630,7 @@ export async function editText(doc, page, model, lines, o) {
   edit.removeGlyphs(gone);
   for (const d of decoGone) edit.removeThin(d.thin);
 
-  const segs = [], polys = []; let top = null, box = null;
+  const segs = [], polys = []; let top = null, box = null, paraN = 0;
   const grow = (s, t) => { const x = s * u[0] + t * n[0], y = s * u[1] + t * n[1]; box = box ? [Math.min(box[0], x), Math.min(box[1], y), Math.max(box[2], x), Math.max(box[3], y)] : [x, y, x, y]; };
   const lineT = (i) => dt + (k !== 1 ? lines[0].t - i * lead * k : i < lines.length ? lines[i].t : lines[lines.length - 1].t - (i - lines.length + 1) * lead);
   const drawLine = (list, x0, t, L0) => {
@@ -642,7 +644,7 @@ export async function editText(doc, page, model, lines, o) {
       let seg = null;
       for (const [a, x] of placed) for (const d of a.draw) {
         const g = { s: x + d.ds + ox, t: t + d.dt + ot, bytes: d.bytes, w: d.w };
-        if (!seg || seg.st !== d.st || Math.abs(seg.t - g.t) > 0.004 * d.st.em) { seg = { st: d.st, t: g.t, glyphs: [] }; segs.push(seg); }
+        if (!seg || seg.st !== d.st || Math.abs(seg.t - g.t) > 0.004 * d.st.em) { seg = { st: d.st, t: g.t, para: paraN, glyphs: [] }; segs.push(seg); }
         seg.glyphs.push(g);
         if (!top) top = { x: g.s * u[0] + g.t * n[0], y: g.s * u[1] + g.t * n[1] };
       }
@@ -679,6 +681,7 @@ export async function editText(doc, page, model, lines, o) {
   for (const l of touched) for (const [a, b, i] of Object.values(l.kept || {})) { const L = lines[i]; l.boxes.push(bboxOf([[a, L.t - 0.24 * L.em], [b, L.t - 0.24 * L.em], [b, L.t + 0.85 * L.em], [a, L.t + 0.85 * L.em]].map(([x, y]) => [x * u[0] + y * n[0], x * u[1] + y * n[1]]))); }
 
   for (const p of plan) {
+    if (p.para) paraN++;
     if (p.keep) continue;
     if (p.from !== undefined) { // ligne identique, seulement décalée verticalement
       const L = lines[p.from];
@@ -815,23 +818,31 @@ export async function addText(doc, page, model, o) {
   const p0 = apply(geom.fromView, o.x, o.y);
   const s0 = p0[0] * u[0] + p0[1] * u[1], t0 = p0[0] * n[0] + p0[1] * n[1] - 0.82 * o.size;
   const rows = o.text.replace(/\r\n?/g, '\n').replace(/\t/g, '    ').normalize('NFC').split('\n');
-  const laid = [];
+  const laid = []; let para = 0;
   for (const row of rows) {
     let gl = [], w = 0;
     for (const ch of Array.from(row)) {
       let st = st0, g = st0.app.encode(ch);
       if (!g) for (const id of [faceId('arimo', o.bold, o.italic), 'symboles-R']) { let a = alts.find((x) => x.app.id === id); if (!a) { a = { ...base, app: await doc.faces.get(id) }; alts.push(a); } g = a.app.encode(ch); if (g) { st = a; break; } }
       if (!g) { if (!report.missing.includes(ch)) report.missing.push(ch); continue; }
-      gl.push({ st, bytes: g.bytes, w: g.w * o.size, s: w }); w += g.w * o.size;
+      gl.push({ st, bytes: g.bytes, w: g.w * o.size, s: w, sp: ch === ' ' }); w += g.w * o.size;
     }
-    laid.push({ gl, w });
+    // Retour automatique avant le bord de la page
+    const max = Math.max(60, geom.w - o.x - 14);
+    while (w > max) {
+      let k = gl.findIndex((g) => g.s + g.w > max); while (k > 0 && !gl[k - 1].sp) k--;
+      if (k <= 0) break;
+      const rest = gl.slice(k), x0 = rest[0].s; gl = gl.slice(0, k); while (gl.length && gl[gl.length - 1].sp) gl.pop();
+      const e = gl[gl.length - 1]; laid.push({ gl, w: e ? e.s + e.w : 0, para }); gl = rest.map((g) => ({ ...g, s: g.s - x0 })); w -= x0;
+    }
+    laid.push({ gl, w, para }); para++;
   }
   const W = Math.max(...laid.map((l) => l.w)), segs = []; let top = null;
   laid.forEach((l, i) => {
     const off = s0 + (o.align === 'right' ? W - l.w : o.align === 'center' ? (W - l.w) / 2 : 0), t = t0 - i * 1.2 * o.size;
     let seg = null;
     for (const g of l.gl) {
-      if (!seg || seg.st !== g.st) { seg = { st: g.st, glyphs: [] }; segs.push(seg); }
+      if (!seg || seg.st !== g.st) { seg = { st: g.st, para: l.para, glyphs: [] }; segs.push(seg); }
       seg.glyphs.push({ s: g.s + off, t, bytes: g.bytes, w: g.w });
     }
     if (!top && l.gl.length) top = { x: off * u[0] + t * n[0], y: off * u[1] + t * n[1] };

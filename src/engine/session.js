@@ -1,7 +1,7 @@
 // Séance de travail sur un document : ouverture, affichage, modifications, export.
 // Aucune dépendance à l'interface : ce module tourne dans un Web Worker (et dans les tests).
 import { EditableDoc } from './doc.js';
-import { FAMILY, matchFamily } from './appfonts.js';
+import { matchFamily } from './appfonts.js';
 import { hexOf } from './color.js';
 import * as E from './edit.js';
 import * as A from './annots.js';
@@ -247,4 +247,3 @@ function upright(q) {
   f.forEach((k, i) => { r[k] = view[i]; });
   return r;
 }
-export { FAMILY };

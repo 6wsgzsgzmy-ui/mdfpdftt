@@ -6,7 +6,7 @@
   "description": "Modif PDF : modifier le texte et les images d'un PDF et fusionner des PDF, sur iPhone, hors ligne.",
   "scripts": {
     "build": "node tools/build.mjs",
-    "test": "node --test tests/",
+    "test": "node --test tests/*.test.mjs",
     "serve": "node tools/serve.mjs"
   },
   "devDependencies": {

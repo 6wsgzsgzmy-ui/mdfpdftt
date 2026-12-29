@@ -6,8 +6,8 @@ const MAX_PX = 5.5e6; // taille maximale d'une surface de dessin (mémoire limit
 const ZMIN = 1, ZMAX = 8;
 
 export class Viewer {
-  constructor(root, { onTap, onSettle, onPage }) {
-    this.root = root; this.onTap = onTap; this.onSettle = onSettle; this.onPage = onPage;
+  constructor(root, { onTap, onSettle, onPage, onView }) {
+    this.root = root; this.onTap = onTap; this.onView = onView; this.onSettle = onSettle; this.onPage = onPage;
     this.z = 1; this.pages = []; this.busy = false; this.dead = false;
     this.stack = h('div', { class: 'stack' }); root.replaceChildren(this.stack);
     this.bind();
@@ -94,7 +94,7 @@ export class Viewer {
     root.addEventListener('touchend', end); root.addEventListener('touchcancel', end);
     for (const n of ['gesturestart', 'gesturechange']) root.addEventListener(n, (e) => e.preventDefault());
     root.addEventListener('wheel', (e) => { if (!e.ctrlKey && !e.metaKey) return; e.preventDefault(); this.setZoom(this.z * Math.exp(-e.deltaY * 0.01), e.clientX, e.clientY); }, { passive: false });
-    root.addEventListener('scroll', () => { this.schedule(60); this.track(); }, { passive: true });
+    root.addEventListener('scroll', () => { this.schedule(60); this.track(); if (this.frozen && this.onView) this.onView(); }, { passive: true });
     root.addEventListener('click', (e) => {
       if (this.pinching) return;
       const el = e.target.closest('.page'); const p = el && this.get(el.dataset.key);
@@ -102,7 +102,7 @@ export class Viewer {
     });
     this.ro = new ResizeObserver(() => {
       if (this.pages.length && this.root.clientWidth !== this.lastW) { const r = this.root.getBoundingClientRect(), a = this.anchorAt(r.left + r.width / 2, r.top + 40); this.layout(); this.restore(a, r.left + r.width / 2, r.top + 40); }
-      this.lastW = this.root.clientWidth; this.schedule(80);
+      this.lastW = this.root.clientWidth; this.schedule(80); if (this.frozen && this.onView) this.onView();
     });
     this.ro.observe(root);
   }
@@ -112,7 +112,14 @@ export class Viewer {
   /** Amène une zone de page dans la partie visible, en zoomant si le texte serait illisible. */
   reveal(key, box, { size = 0, top = 0.3, instant } = {}) {
     const p = this.get(key); if (!p) return;
-    if (size) { const want = 15 / (size * (this.fit / p.w)); if (want > this.z * 1.15) { this.z = Math.min(want, 3.2); this.layout(); } }
+    if (size) {
+      const want = 15 / (size * (this.fit / p.w));
+      if (want > this.z * 1.15) { // on agrandit sans perdre des yeux le texte touché
+        const mid = () => { const e = p.el.getBoundingClientRect(); return [e.left + ((box[0] + Math.min(box[2], box[0] + 60)) / 2) * p.css, e.top + ((box[1] + box[3]) / 2) * p.css]; };
+        const [x, y] = mid(); this.z = Math.min(want, 3.2); this.layout(); const [x2, y2] = mid();
+        this.root.scrollLeft += x2 - x; this.root.scrollTop += y2 - y;
+      }
+    }
     const W = this.root.clientWidth, H = this.root.clientHeight, r = this.root.getBoundingClientRect(), e = p.el.getBoundingClientRect();
     const x0 = e.left - r.left + box[0] * p.css, x1 = e.left - r.left + box[2] * p.css, y0 = e.top - r.top + box[1] * p.css, y1 = e.top - r.top + box[3] * p.css;
     let dx = 0, dy = 0;
@@ -180,7 +187,7 @@ export class Viewer {
         const im = await call('render', { key: p.id, scale: j.scale, rect: j.kind === 'detail' ? j.rect : null }).catch((e) => { console.error(e); return null; });
         if (this.dead) return;
         if (!im) { if (j.kind === 'base') { p.baseRev = rev; p.baseScale = 99; } else break; continue; }
-        if (j.kind === 'base') { paint(p.base, im); p.baseRev = rev; p.baseScale = j.scale; p.el.classList.add('on'); if (p.detail && (!p.dinfo || p.dinfo.rev !== rev)) { p.detail.remove(); p.detail = null; } }
+        if (j.kind === 'base') { paint(p.base, im); p.baseRev = rev; p.baseScale = j.scale; p.el.classList.add('on'); if (p.detail && (!p.dinfo || p.dinfo.rev !== rev) && p.css * Math.min(3, window.devicePixelRatio || 1) <= p.baseScale * 1.15) { p.detail.remove(); p.detail = null; } }
         else if (rev === p.rev) this.putDetail(p, im, j, rev);
       }
       const r = this.root.getBoundingClientRect(), far = r.height * 3;
