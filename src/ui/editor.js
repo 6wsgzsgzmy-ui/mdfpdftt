@@ -76,6 +76,7 @@ export class Editor {
     else if (!s) list = [t('Texte', 'text', () => this.setMode('text')), t('Image', 'image', () => this.addImage()), t('Masquer', 'cover', () => this.setMode('cover')), t('Pages', 'pages', () => this.openPages())];
     else if (s.kind === 'text') list = [t('Modifier', 'edit', () => this.openTyper('text'), 'pri'), t('Style', 'style', () => this.openTyper('style')), s.item.blockQuad ? t(s.scope ? 'Une ligne' : 'Le bloc', 'frame', () => this.widen()) : null, t('Supprimer', 'trash', () => this.remove(), 'del')];
     else if (s.kind === 'image') list = [t('Remplacer', 'swap', () => this.replaceImage(), 'pri'), s.swap ? t(s.swap.fill ? 'Image entière' : 'Remplir', 'frame', () => this.toggleFill()) : t('Pivoter', 'rotate', () => this.rotateImage()), t('Supprimer', 'trash', () => this.remove(), 'del')];
+    else if (s.kind === 'annot') list = [s.item.sub === 'FreeText' ? t('Modifier', 'edit', () => this.openTyper('text'), 'pri') : null, t('Supprimer', 'trash', () => this.remove(), 'del')];
     else list = [t('Couleur', 'edit', () => this.coverColor(), 'pri'), t('Supprimer', 'trash', () => this.remove(), 'del')];
     this.foot.replaceChildren(...list.filter(Boolean));
   }
@@ -129,7 +130,7 @@ export class Editor {
   flash(key, m) {
     const p = this.viewer.get(key); if (!p) return;
     const g = h('div', { class: 'flash', 'aria-hidden': 'true' });
-    for (const u of [...m.units, ...m.images.filter((i) => !i.background)].slice(0, 400)) g.append(this.place(h('i', {}), u.kind === 'image' ? rectQuad(u.box) : u.quad, p));
+    for (const u of [...m.units, ...m.images.filter((i) => !i.background), ...m.annots].slice(0, 400)) g.append(this.place(h('i', {}), u.kind === 'image' ? rectQuad(u.box) : u.quad, p));
     p.over.append(g); setTimeout(() => g.remove(), 1500);
   }
 
@@ -154,7 +155,10 @@ export class Editor {
     const p = this.viewer.get(pt.key), tol = 9 / p.css, s = this.sel;
     if (s && s.key === pt.key && s.kind === 'text' && inside(s.quad, pt.x, pt.y, tol)) { this.openTyper('text'); return; }
     const hits = (l, t) => l.filter((u) => inside(u.quad, pt.x, pt.y, t)).sort((a, b) => area(a.quad) - area(b.quad));
-    let it = hits(m.covers, 2 / p.css)[0] || hits(m.units, 1 / p.css)[0] || hits(m.images.filter((i) => !i.background), 0)[0] || hits(m.units, tol)[0];
+    const an = hits(m.annots, 3 / p.css)[0];
+    if (an && an.kind === 'check') { if (an.ro) toast('Cette case est en lecture seule.'); else this.run(pt.key, { type: 'check', annot: an.id }, 'Case à cocher'); return; }
+    if (an && an.kind === 'field') { this.select(null); if (an.ro || an.secret) toast('Ce champ est en lecture seule.'); else if (an.choice) this.pickChoice(pt.key, an); else this.startTyper({ key: pt.key, unit: null, field: an, view: 'text', orig: { text: an.text, size: 12, color: '#000000', align: 'left' } }); return; }
+    let it = an || hits(m.covers, 2 / p.css)[0] || hits(m.units, 1 / p.css)[0] || hits(m.images.filter((i) => !i.background), 0)[0] || hits(m.units, tol)[0];
     if (!it) {
       const bg = m.images.find((i) => i.background && inside(i.quad, pt.x, pt.y, 0));
       if (bg && m.scan) { if (s) this.select(null); else toast('Cette page est une image : masquez la zone, puis écrivez par-dessus.', { action: 'Masquer', run: () => this.setMode('cover') }); return; }
@@ -169,7 +173,7 @@ export class Editor {
     this.sel = null;
     if (s) {
       const p = this.viewer.get(s.key), m = this.models.get(s.key + ':' + (p && p.rev)), v = m && m.v;
-      const it = v && (s.kind === 'text' ? v.units : s.kind === 'image' ? v.images : v.covers).find((u) => u.id === s.id);
+      const it = v && ({ text: v.units, image: v.images, cover: v.covers, annot: v.annots }[s.kind]).find((u) => u.id === s.id);
       if (p && it) {
         const quad = s.kind === 'image' && it.cropped ? rectQuad(it.box) : s.scope && it.blockQuad ? it.blockQuad : it.quad;
         this.sel = { ...s, item: it, quad }; this.drawBox(p);
@@ -182,7 +186,7 @@ export class Editor {
   widen() { const s = this.sel; this.select({ key: s.key, kind: 'text', id: s.id, line: s.line, scope: s.scope ? undefined : 'block' }); }
 
   drawBox(p) {
-    const s = this.sel, b = h('div', { class: 'sel ' + s.kind, role: 'img', 'aria-label': s.kind === 'text' ? 'Texte sélectionné : ' + s.item.text.slice(0, 80) : s.kind === 'image' ? 'Image sélectionnée' : 'Cache sélectionné' });
+    const s = this.sel, b = h('div', { class: 'sel ' + s.kind, role: 'img', 'aria-label': s.kind === 'text' ? 'Texte sélectionné : ' + s.item.text.slice(0, 80) : s.kind === 'image' ? 'Image sélectionnée' : s.kind === 'annot' ? 'Annotation sélectionnée' : 'Cache sélectionné' });
     this.place(b, s.quad, p, s.kind === 'text' ? 2.5 / p.css : 0);
     if (s.kind !== 'text') for (const c of ['nw', 'ne', 'se', 'sw']) b.append(h('i', { class: 'hd ' + c, 'data-c': c }));
     p.over.append(b); this.box = b; this.armDrag(b, p);
@@ -218,7 +222,7 @@ export class Editor {
     const u = [(b2[0] - a[0]) / w, (b2[1] - a[1]) / w], v = [(d[0] - a[0]) / ht, (d[1] - a[1]) / ht];
     let du = dx * u[0] + dy * u[1], dv = dx * v[0] + dy * v[1]; const sx = c[1] === 'e' ? 1 : -1, sy = c[0] === 's' ? 1 : -1;
     let nw = Math.max(8, w + sx * du), nh = Math.max(8, ht + sy * dv);
-    if (s.kind === 'image') { const k = Math.max(nw / w, nh / ht, 8 / Math.min(w, ht)); nw = w * k; nh = ht * k; }
+    if (s.kind === 'image' || s.kind === 'annot') { const k = Math.max(nw / w, nh / ht, 8 / Math.min(w, ht)); nw = w * k; nh = ht * k; }
     const ox = sx < 0 ? w - nw : 0, oy = sy < 0 ? ht - nh : 0, P = (x, y) => [a[0] + u[0] * x + v[0] * y, a[1] + u[1] * x + v[1] * y];
     return [P(ox, oy), P(ox + nw, oy), P(ox + nw, oy + nh), P(ox, oy + nh)];
   }
@@ -226,6 +230,7 @@ export class Editor {
   commitQuad(q) {
     const s = this.sel;
     if (s.kind === 'cover') return this.run(s.key, { type: 'moveCover', cover: s.id, quad: q }, 'Cache');
+    if (s.kind === 'annot') return this.run(s.key, { type: 'moveAnnot', annot: s.id, quad: q }, 'Annotation');
     // Image rognée : l'interface montre la partie visible, on applique la même transformation à l'image entière
     let quad = q;
     if (s.item.cropped) { const a = box(s.quad), b = box(q), kx = (b[2] - b[0]) / (a[2] - a[0]), ky = (b[3] - b[1]) / (a[3] - a[1]); quad = s.item.quad.map(([x, y]) => [b[0] + (x - a[0]) * kx, b[1] + (y - a[1]) * ky]); }
@@ -235,6 +240,7 @@ export class Editor {
     const s = this.sel, mv = (q) => q.map(([x, y]) => [x + dx, y + dy]);
     if (s.kind === 'text') return this.run(s.key, { type: 'text', unit: s.id, scope: s.scope, dx, dy }, 'Déplacement');
     if (s.kind === 'cover') return this.run(s.key, { type: 'moveCover', cover: s.id, quad: mv(s.quad) }, 'Cache');
+    if (s.kind === 'annot') return this.run(s.key, { type: 'moveAnnot', annot: s.id, quad: mv(s.quad) }, 'Annotation');
     return this.run(s.key, { type: 'moveImage', image: s.id, quad: mv(s.item.quad) }, 'Image');
   }
 
@@ -257,6 +263,7 @@ export class Editor {
   after(rep) {
     if (!rep) return;
     if (rep.missing && rep.missing.length) toast(`Impossible d\u2019écrire ${rep.missing.slice(0, 5).join(' ')} dans un PDF avec les polices de l\u2019app.`, { ms: 6000 });
+    else if (rep.link) toast(`Le lien ouvre maintenant ${rep.link}`);
     else if (rep.overflow) toast('Le texte agrandi recouvre la suite. Réduisez-le ou déplacez le bloc du dessous.', { ms: 6500 });
   }
   sync(r) { this.pages = r.pages; this.viewer.setPages(r.pages); this.undoN = r.undo || 0; this.redoN = r.redo || 0; this.bUndo.disabled = !this.undoN; this.bRedo.disabled = !this.redoN; }
@@ -273,13 +280,18 @@ export class Editor {
 
   remove() {
     const s = this.sel; if (!s) return;
-    const op = s.kind === 'text' ? { type: 'text', unit: s.id, scope: s.scope, text: '' } : s.kind === 'image' ? { type: 'removeImage', image: s.id } : { type: 'removeCover', cover: s.id };
-    this.run(s.key, op, 'Suppression').then((r) => { if (r && r.changed) toast({ text: 'Texte supprimé', image: 'Image supprimée', cover: 'Cache retiré' }[s.kind], { action: 'Annuler', run: () => this.history('undo'), ms: 3500 }); });
+    const op = s.kind === 'text' ? { type: 'text', unit: s.id, scope: s.scope, text: '' } : s.kind === 'image' ? { type: 'removeImage', image: s.id } : s.kind === 'annot' ? { type: 'removeAnnot', annot: s.id } : { type: 'removeCover', cover: s.id };
+    this.run(s.key, op, 'Suppression').then((r) => { if (r && r.changed) toast({ text: 'Texte supprimé', image: 'Image supprimée', annot: 'Annotation supprimée', cover: 'Cache retiré' }[s.kind], { action: 'Annuler', run: () => this.history('undo'), ms: 3500 }); });
   }
 
   // --- saisie du texte et style
   openTyper(view) {
-    const s = this.sel; if (!s || s.kind !== 'text' || this.typer) return;
+    const s = this.sel; if (!s || this.typer) return;
+    if (s.kind === 'annot') { // texte posé avec « Annoter » : il devient un texte de la page
+      const a = s.item, b = box(s.quad);
+      this.startTyper({ key: s.key, unit: null, annot: a, at: { x: b[0] + 2, y: b[1] + 2 }, view: 'text', orig: { text: a.text, size: a.size, color: a.color, face: a.key, bold: a.bold, italic: false, align: a.align } }); return;
+    }
+    if (s.kind !== 'text') return;
     const u = s.item, wide = s.scope === 'block';
     if (view === 'text' && u.rtl) { toast('L\u2019écriture de droite à gauche ne peut pas être modifiée ici. Vous pouvez la déplacer ou la supprimer.'); return; }
     const o = { text: u.text, size: u.size, color: u.color, face: undefined, bold: u.bold, italic: u.italic, align: u.align };
@@ -309,12 +321,13 @@ export class Editor {
     }
     t.el = h('form', { class: 'typer ' + t.view, on: { submit: (e) => { e.preventDefault(); this.endTyper(true); } } },
       h('div', { class: 'head' }, h('button', { type: 'button', class: 'link', on: { click: () => this.endTyper(false) } }, 'Annuler'), t.scope, h('button', { type: 'submit', class: 'link strong' }, 'OK')),
-      t.view === 'text' && t.area, t.note, t.row);
-    this.el.append(t.el); this.el.classList.add('typing'); this.styleRow(); this.tools();
+      t.view === 'text' && t.area, t.note, !t.field && t.row);
+    this.el.append(t.el); this.el.classList.add('typing'); if (!t.field) this.styleRow(); this.tools();
+    if (t.field) { if (t.field.max) t.area.maxLength = t.field.max; if (!t.field.multi) { t.area.rows = 1; t.area.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); this.endTyper(true); } }); } }
     t.area.addEventListener('input', () => { t.cur.text = t.area.value; this.grow(); this.preview(); });
     if (t.view === 'text') { t.area.focus({ preventScroll: true }); t.area.setSelectionRange(t.area.value.length, t.area.value.length); this.grow(); }
-    const q = u ? u.quad : rectQuad([t.at.x, t.at.y, t.at.x + 40, t.at.y + t.cur.size * 1.2]);
-    if (!u) { const p = this.viewer.get(t.key); t.mark = this.place(h('div', { class: 'caret' }), rectQuad([t.at.x, t.at.y, t.at.x + 1, t.at.y + t.cur.size]), p); p.over.append(t.mark); }
+    const q = u ? u.quad : t.field ? t.field.quad : rectQuad([t.at.x, t.at.y, t.at.x + 40, t.at.y + t.cur.size * 1.2]);
+    if (t.field) { const p = this.viewer.get(t.key); t.mark = this.place(h('div', { class: 'sel live' }), q, p); p.over.append(t.mark); } else if (!u && !t.annot) { const p = this.viewer.get(t.key); t.mark = this.place(h('div', { class: 'caret' }), rectQuad([t.at.x, t.at.y, t.at.x + 1, t.at.y + t.cur.size]), p); p.over.append(t.mark); }
     const show = () => { if (this.typer === t) this.viewer.reveal(t.key, box(q), { size: u ? u.size : t.cur.size, top: 0.35 }); };
     requestAnimationFrame(show); setTimeout(show, 380); // après l'ouverture du clavier
   }
@@ -362,6 +375,8 @@ export class Editor {
 
   buildOp() {
     const t = this.typer, { cur: c, orig: o, unit: u } = t;
+    if (t.field) return c.text !== o.text ? { type: 'field', annot: t.field.id, text: c.text } : null;
+    if (t.annot) { if (JSON.stringify(c) === JSON.stringify(o)) return null; if (!c.text.trim()) return { type: 'removeAnnot', annot: t.annot.id }; return { type: 'freeText', annot: t.annot.id, x: t.at.x, y: t.at.y, text: c.text.replace(/\s+$/, ''), size: c.size, color: c.color, face: c.face, bold: c.bold, italic: c.italic, align: c.align }; }
     if (!u) return c.text.trim() ? { type: 'addText', x: t.at.x, y: t.at.y, text: c.text.replace(/\s+$/, ''), size: c.size, color: c.color, face: c.face, bold: c.bold, italic: c.italic, align: c.align === 'justify' ? 'left' : c.align } : null;
     const op = { type: 'text', unit: u.id, scope: t.scopeV, line: t.line }; let ch = false;
     if (t.view === 'text' && c.text !== o.text) { op.text = c.text; ch = true; }
@@ -386,7 +401,7 @@ export class Editor {
         const r = op ? await call('preview', { key: t.key, op, scale: rg.scale, rect: rg.rect }) : { image: await call('render', { key: t.key, scale: rg.scale, rect: rg.rect }) };
         if (this.typer !== t) return;
         if (r.image) { p.keep = true; this.viewer.putDetail(p, r.image, rg, 'aperçu'); }
-        if (t.mark) t.mark.hidden = !!op; if (this.box) this.box.classList.toggle('live', !!op);
+        if (t.mark && !t.field) t.mark.hidden = !!op; if (this.box) this.box.classList.toggle('live', !!op);
         this.notes(r.report);
       } catch (e) { console.error(e); if (this.typer === t) t.note.textContent = explain(e); } finally { t.busy = false; if (t.again && this.typer === t) { t.again = false; this.preview(); } }
     }, 130);
@@ -405,11 +420,16 @@ export class Editor {
     this.typer = null; t.el.remove(); if (t.mark) t.mark.remove(); this.el.classList.remove('typing');
     const p = this.viewer.get(t.key); if (p) p.keep = false; this.viewer.frozen = false;
     if (document.activeElement) document.activeElement.blur();
-    if (op) this.run(t.key, op, t.unit ? 'Texte' : 'Ajout de texte'); else {
+    if (op) this.run(t.key, op, t.field ? 'Formulaire' : t.unit || t.annot ? 'Texte' : 'Ajout de texte'); else {
       if (p && p.dinfo && p.dinfo.rev === 'aperçu') { if (p.detail) p.detail.remove(); p.detail = null; }
       if (this.box) this.box.classList.remove('live'); this.tools();
     }
     this.viewer.schedule(0);
+  }
+
+  async pickChoice(key, f) {
+    const v = await sheet('Choisir une valeur', (close) => h('div', { class: 'rows' }, ...f.choice.map(([k, l]) => h('button', { type: 'button', class: 'row', on: { click: () => close(k) } }, h('span', { class: 'nm' }, l), k === f.text && icon('check', 20)))));
+    if (v !== undefined && v !== f.text) this.run(key, { type: 'field', annot: f.id, text: v }, 'Formulaire');
   }
 
   // --- images

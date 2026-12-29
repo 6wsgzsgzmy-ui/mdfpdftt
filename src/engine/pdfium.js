@@ -18,9 +18,21 @@ export class Pdfium {
     this.x.HEAPU8.set(bytes, p);
     const d = this.m.FPDF_LoadMemDocument(p, bytes.length, password);
     if (!d) { const e = this.m.FPDF_GetLastError(); this.free(p); throw Object.assign(new Error('PDFium ' + e), { code: ERR[e] || 'inconnu' }); }
-    return { d, p, pages: this.m.FPDF_GetPageCount(d), cur: null };
+    const o = { d, p, pages: this.m.FPDF_GetPageCount(d), cur: null, form: 0 };
+    if (this.m.FPDF_GetFormType(d) > 0) { // champs de formulaire : dessinés à part par PDFium
+      o.info = this.m.PDFiumExt_OpenFormFillInfo(); o.form = this.m.PDFiumExt_InitFormFillEnvironment(d, o.info);
+      if (o.form) this.m.FPDF_SetFormFieldHighlightAlpha(o.form, 0);
+    }
+    return o;
   }
-  close(doc) { if (!doc || !doc.d) return; if (doc.cur) this.m.FPDF_ClosePage(doc.cur.h); this.m.FPDF_CloseDocument(doc.d); this.free(doc.p); doc.d = 0; doc.cur = null; }
+  leave(doc) { if (!doc.cur) return; if (doc.form) this.m.FORM_OnBeforeClosePage(doc.cur.h, doc.form); this.m.FPDF_ClosePage(doc.cur.h); doc.cur = null; }
+  close(doc) {
+    if (!doc || !doc.d) return;
+    this.leave(doc);
+    if (doc.form) this.m.PDFiumExt_ExitFormFillEnvironment(doc.form);
+    this.m.FPDF_CloseDocument(doc.d); if (doc.info) this.m.PDFiumExt_CloseFormFillInfo(doc.info);
+    this.free(doc.p); doc.d = 0; doc.form = 0;
+  }
 
   security(doc) {
     const enc = this.m.EPDF_IsEncrypted(doc.d);
@@ -30,8 +42,9 @@ export class Pdfium {
 
   page(doc, i) {
     if (doc.cur && doc.cur.i === i) return doc.cur.h;
-    if (doc.cur) this.m.FPDF_ClosePage(doc.cur.h);
+    this.leave(doc);
     const h = this.m.FPDF_LoadPage(doc.d, i);
+    if (h && doc.form) this.m.FORM_OnAfterLoadPage(h, doc.form);
     doc.cur = h ? { i, h } : null;
     return h;
   }
@@ -49,6 +62,7 @@ export class Pdfium {
     const bmp = this.m.FPDFBitmap_CreateEx(w, h, 4, ptr, w * 4);
     this.m.FPDFBitmap_FillRect(bmp, 0, 0, w, h, 0xffffffff);
     this.m.FPDF_RenderPageBitmap(bmp, pg, -x, -y, W, H, 0, 0x01 | 0x10);
+    if (doc.form) this.m.FPDF_FFLDraw(doc.form, bmp, pg, -x, -y, W, H, 0, 0x01 | 0x10);
     const out = new Uint8ClampedArray(this.x.HEAPU8.buffer, ptr, w * h * 4).slice();
     this.m.FPDFBitmap_Destroy(bmp); this.free(ptr);
     return { data: out, w, h };

@@ -87,15 +87,17 @@ export class EditableDoc {
   }
 
   // --- historique
-  commit(pages, label) {
-    this.undoStack.push({ pages: this.pages, label });
+  /** objs : objets partagés modifiés (champs de formulaire), sous la forme [réf, avant, après]. */
+  commit(pages, label, objs = null) {
+    if (objs) for (const [r, , after] of objs) this.ctx.assign(r, after);
+    this.undoStack.push({ pages: this.pages, label, objs });
     if (this.undoStack.length > 200) this.undoStack.shift();
     this.redoStack = []; this.pages = pages; this.version++;
   }
   /** Remplace l'état courant sans créer d'étape (aperçu pendant la saisie). */
   setPage(i, dict) { const a = this.pages.slice(); a[i] = { ...a[i], dict, origin: null }; return a; }
-  undo() { const s = this.undoStack.pop(); if (!s) return null; this.redoStack.push({ pages: this.pages, label: s.label }); const before = this.pages; this.pages = s.pages; this.version++; return { label: s.label, page: firstDiff(before, s.pages) }; }
-  redo() { const s = this.redoStack.pop(); if (!s) return null; this.undoStack.push({ pages: this.pages, label: s.label }); const before = this.pages; this.pages = s.pages; this.version++; return { label: s.label, page: firstDiff(before, s.pages) }; }
+  undo() { const s = this.undoStack.pop(); if (!s) return null; if (s.objs) for (const [r, old] of s.objs) this.ctx.assign(r, old); this.redoStack.push({ pages: this.pages, label: s.label, objs: s.objs }); const before = this.pages; this.pages = s.pages; this.version++; return { label: s.label, page: firstDiff(before, s.pages) }; }
+  redo() { const s = this.redoStack.pop(); if (!s) return null; if (s.objs) for (const [r, , after] of s.objs) this.ctx.assign(r, after); this.undoStack.push({ pages: this.pages, label: s.label, objs: s.objs }); const before = this.pages; this.pages = s.pages; this.version++; return { label: s.label, page: firstDiff(before, s.pages) }; }
 
   // --- pages
   reorder(ids) { const m = new Map(this.pages.map((p) => [p.id, p])); this.commit(ids.map((i) => m.get(i)).filter(Boolean), 'Ordre des pages'); }
@@ -163,11 +165,29 @@ export class EditableDoc {
     const pr = ctx.nextRef(), pg = ctx.nextRef(), override = new Map();
     let d = dict.clone(); d.set(N('Parent'), pg);
     const an = get(ctx, d, 'Annots');
-    if (an instanceof PDFArray) { const l = an.asArray().filter((r) => { const x = deref(ctx, r); return x instanceof PDFDict && nameOf(get(ctx, x, 'Subtype')) !== 'Popup'; }); d.set(N('Annots'), ctx.obj(l)); }
+    const fields = [];
+    if (an instanceof PDFArray) {
+      const l = [];
+      for (const r of an.asArray()) {
+        const x = deref(ctx, r), sub = x instanceof PDFDict ? nameOf(get(ctx, x, 'Subtype')) : 'Popup'; if (sub === 'Popup') continue;
+        if (sub !== 'Widget') { l.push(r); continue; }
+        // Champ de formulaire : copie autonome, avec ce qu'il hérite de ses parents
+        const w = x.clone(); let g = 0;
+        for (let up = get(ctx, x, 'Parent'); up instanceof PDFDict && g++ < 30; up = get(ctx, up, 'Parent')) for (const k of ['FT', 'Ff', 'V', 'DA', 'Q', 'MaxLen', 'Opt']) if (!w.get(N(k)) && up.get(N(k))) w.set(N(k), up.get(N(k)));
+        w.delete(N('Parent')); w.delete(N('Kids')); w.set(N('T'), PDFString.of('c' + fields.length));
+        const wr = ctx.nextRef(); override.set(wr.toString(), w); fields.push(wr); l.push(wr);
+      }
+      d.set(N('Annots'), ctx.obj(l));
+    }
     override.set(pr.toString(), d);
     const pages = ctx.obj({ Type: 'Pages', Count: 1 }); pages.set(N('Kids'), ctx.obj([pr])); override.set(pg.toString(), pages);
     const root = ctx.obj({ Type: 'Catalog' }); root.set(N('Pages'), pg);
     const oc = raw(this.root, 'OCProperties'); if (oc) root.set(N('OCProperties'), oc);
+    if (fields.length) {
+      const af = get(ctx, this.root, 'AcroForm'), f = ctx.obj({}); f.set(N('Fields'), ctx.obj(fields));
+      for (const k of ['DR', 'DA', 'Q']) { const v = raw(af, k); if (v) f.set(N(k), v); }
+      root.set(N('AcroForm'), f);
+    }
     return writePdf(ctx, root, { render: true, compress: false, override });
   }
 

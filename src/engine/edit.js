@@ -6,7 +6,7 @@ import { bboxOf, pageGeometry } from './interpret.js';
 import { unitQuad } from './layout.js';
 import { rgbOf } from './color.js';
 import {
-  IDENT, N, PDFArray, PDFDict, PDFName, PDFNumber, PDFRawStream, PDFRef, apply, concat, deref, fmt, fmtM, get, invert, latin1, mul, nameOf, numsOf, pdfName,
+  IDENT, N, PDFArray, PDFDict, PDFHexString, PDFName, PDFNumber, PDFRawStream, PDFRef, apply, concat, deref, fmt, fmtM, get, invert, latin1, mul, nameOf, numsOf, pdfName,
 } from './obj.js';
 
 const med = (a) => { const s = a.slice().sort((x, y) => x - y); return s.length ? s[s.length >> 1] : 0; };
@@ -353,7 +353,7 @@ function pushDown(edit, model, lines, grow, extent) {
   const deco = new Set(); for (const m of moves) for (const L of m.lines) for (const d of decorations(it, L)) deco.add(d.thin);
   for (const L of lines) for (const d of decorations(it, L)) deco.add(d.thin);
   if (it.images.some((i) => !i.hidden && hit(i.quad)) || it.shapes.some((q) => hit(q)) || it.thin.some((t) => !deco.has(t) && hit(t.pts))) return { ok: false };
-  for (const m of moves) relocate(edit, it, m.lines, { dt: -m.shift });
+  for (const m of moves) { relocate(edit, it, m.lines, { dt: -m.shift }); shiftLinks(edit, m.lines, -m.shift * n[0], -m.shift * n[1]); }
   return { ok: true, moved: moves.length };
 }
 
@@ -377,6 +377,7 @@ export async function editText(doc, page, model, lines, o) {
     for (const c of L.chars) {
       const e = { ch: c.ch, g: c.g, sub: c.sub, n: c.n, extra: c.extra, line: i, gap: c.gap, after: c.after };
       e.s = c.g ? c.g.s : c.after.s + c.after.adv; e.e = c.g ? c.g.s + c.g.adv : e.s + c.gap;
+      e.links = e.ch === ' ' && !c.g ? [] : linksAt(edit, ((e.s + e.e) / 2) * u[0] + (L.t + 0.3 * L.em) * n[0], ((e.s + e.e) / 2) * u[1] + (L.t + 0.3 * L.em) * n[1]);
       e.deco = deco.filter((d) => (e.s + e.e) / 2 > d.a - 0.05 * L.em && (e.s + e.e) / 2 < d.b + 0.05 * L.em);
       old.push(e);
     }
@@ -398,7 +399,7 @@ export async function editText(doc, page, model, lines, o) {
   const reflow = o.text !== undefined || restyled || (o.align && o.align !== o.autoAlign);
   if (!reflow && !o.scan) {
     const top = relocate(edit, it, lines, { ds, dt, color: o.color });
-    if (ds || dt) touchLinks(edit, lines, [dx, dy]);
+    if (ds || dt) { shiftLinks(edit, lines, dx, dy); commitLinks(edit); }
     return { page: edit.finish(), anchor: top, report };
   }
 
@@ -458,14 +459,14 @@ export async function editText(doc, page, model, lines, o) {
   for (let j = 0; j < txt.length;) {
     const ch = txt[j], oi = map[j], e = oi >= 0 ? old[oi] : null;
     if (ch === '\n') { atoms.push({ nl: true, i0: oi, i1: oi, j }); j++; continue; }
-    const st = restyle(src[j].st), deco = e && !e.brk ? e.deco : src[j].e.deco;
+    const st = restyle(src[j].st), from = e && !e.brk ? e : src[j].e, deco = from.deco, links = from.links;
     if (e && e.g && !st.want) {
       let ok = e.sub === 0;
       for (let q = 1; q < e.n && ok; q++) ok = map[j + q] === oi + q;
       if (ok) {
         const gs = [e.g, ...(e.extra || [])], L = lines[e.line];
         atoms.push({
-          ch: txt.slice(j, j + e.n).join(''), st, space: ch === ' ' && e.n === 1, i0: oi, i1: oi + e.n - 1, j, deco, nb: e.g.g.nb,
+          ch: txt.slice(j, j + e.n).join(''), st, space: ch === ' ' && e.n === 1, i0: oi, i1: oi + e.n - 1, j, deco, links, nb: e.g.g.nb,
           draw: gs.map((g) => ({ st: restyle(styleOf(g.show)), bytes: g.show.font.bytesOf(g.g), w: g.nat * k, ds: (g.s - e.g.s) * k, dt: (g.t - L.t) * k })),
           nat: (ch === ' ' ? g0nat(e.g) : e.g.adv) * k, vis: e.g.nat * k,
         });
@@ -475,12 +476,12 @@ export async function editText(doc, page, model, lines, o) {
     if (ch === ' ') {
       const gap = e && e.gap && !st.want && align !== 'justify' ? e.gap * k : null;
       const enc = st.want || (e && !e.g && !e.brk) ? null : encodeDoc(st, ' ');
-      atoms.push({ ch, st, space: true, i0: oi, i1: oi, j, deco, draw: enc ? [{ st, bytes: enc.bytes, w: adv({ ...st, Tc: 0 }, enc.w), ds: 0, dt: 0 }] : [], nat: gap ?? ((enc ? adv(st, enc.w) : st.pdf.spaceWidth * st.size * st.Tz * st.ux) + (align === 'justify' ? 0 : (st.Tw || 0) * k * st.Tz * st.ux)), vis: 0, wantSpace: !!st.want });
+      atoms.push({ ch, st, space: true, i0: oi, i1: oi, j, deco, links, draw: enc ? [{ st, bytes: enc.bytes, w: adv({ ...st, Tc: 0 }, enc.w), ds: 0, dt: 0 }] : [], nat: gap ?? ((enc ? adv(st, enc.w) : st.pdf.spaceWidth * st.size * st.Tz * st.ux) + (align === 'justify' ? 0 : (st.Tw || 0) * k * st.Tz * st.ux)), vis: 0, wantSpace: !!st.want });
       j++; continue;
     }
     const enc = st.want ? null : encodeDoc(st, ch);
     const lift = e && e.g ? (e.g.t - lines[e.line].t) * k : src[j].e.g && src[j].e.g.em < 0.85 * lines[src[j].e.line].em && oi < 0 ? (src[j].e.g.t - lines[src[j].e.line].t) * k : 0;
-    atoms.push({ ch, st, i0: oi, i1: oi, j, deco, lift, enc, nb: ch === '\u00a0' || ch === '\u202f', draw: enc ? [{ st, bytes: enc.bytes, w: adv({ ...st, Tc: 0 }, enc.w), ds: 0, dt: lift }] : null, nat: enc ? adv(st, enc.w) : 0, vis: enc ? adv({ ...st, Tc: 0 }, enc.w) : 0 });
+    atoms.push({ ch, st, i0: oi, i1: oi, j, deco, links, lift, enc, nb: ch === '\u00a0' || ch === '\u202f', draw: enc ? [{ st, bytes: enc.bytes, w: adv({ ...st, Tc: 0 }, enc.w), ds: 0, dt: lift }] : null, nat: enc ? adv(st, enc.w) : 0, vis: enc ? adv({ ...st, Tc: 0 }, enc.w) : 0 });
     j++;
   }
 
@@ -504,7 +505,7 @@ export async function editText(doc, page, model, lines, o) {
         if (!g) { if (!report.missing.includes(ch)) report.missing.push(ch); continue; }
         if (why && !report.fallback) report.fallback = { family: FAMILY.get(st.app.key).label, chars: why };
         const w = g.w * st.size * st.Tz * st.ux, lift = a.lift ?? (a.draw && a.draw[0] ? a.draw[0].dt : 0);
-        out.push({ ch, st, space: a.space, i0: a.i0, i1: a.i1, j: a.j, deco: a.deco, draw: [{ st, bytes: g.bytes, w, ds: 0, dt: lift }], nat: w, vis: a.space ? 0 : w, conv: true });
+        out.push({ ch, st, space: a.space, i0: a.i0, i1: a.i1, j: a.j, deco: a.deco, links: a.links, draw: [{ st, bytes: g.bytes, w, ds: 0, dt: lift }], nat: w, vis: a.space ? 0 : w, conv: true });
       }
     }
     return out;
@@ -648,6 +649,12 @@ export async function editText(doc, page, model, lines, o) {
     }
     const em = Math.max(...list.map((a) => (a.st ? a.st.em : 0)), 1);
     grow(x0 - 0.05 * em, t - 0.25 * em); grow(x1 + 0.05 * em, t + 0.85 * em);
+    for (const l of touched) { // nouvelle étendue de chaque lien sur cette ligne
+      const on = placed.filter(([a]) => (a.links || []).includes(l)), vis_ = on.filter(([a]) => !a.space); if (!vis_.length) continue;
+      const q = vis_[0][1], z = vis_[vis_.length - 1], r = z[1] + (z[0].vis || z[0].adv);
+      l.now = (l.now || '') + on.map(([a]) => a.ch).join('');
+      l.boxes.push(bboxOf([[q, t - 0.24 * em], [r, t - 0.24 * em], [r, t + 0.85 * em], [q, t + 0.85 * em]].map(([a, b]) => [a * u[0] + b * n[0], a * u[1] + b * n[1]])));
+    }
     // Soulignements et barrés : retracés à la nouvelle longueur
     let cur = null;
     const flush = () => { if (cur) polys.push(cur); cur = null; };
@@ -661,6 +668,15 @@ export async function editText(doc, page, model, lines, o) {
     flush();
     return x1;
   };
+
+  // Liens touchés par les lignes réécrites : leur zone est recalculée
+  const touched = new Set(), was = new Map();
+  for (const e of old) if (e.links && !keepLines.has(e.line)) for (const l of e.links) { touched.add(l); l.boxes = []; }
+  for (const e of old) for (const l of e.links || []) if (touched.has(l)) {
+    was.set(l, (was.get(l) || '') + e.ch);
+    if (keepLines.has(e.line)) { const k0 = 'k' + e.line; l.kept = l.kept || {}; const b = l.kept[k0] || (l.kept[k0] = [e.s, e.e, e.line]); b[1] = e.e; }
+  }
+  for (const l of touched) for (const [a, b, i] of Object.values(l.kept || {})) { const L = lines[i]; l.boxes.push(bboxOf([[a, L.t - 0.24 * L.em], [b, L.t - 0.24 * L.em], [b, L.t + 0.85 * L.em], [a, L.t + 0.85 * L.em]].map(([x, y]) => [x * u[0] + y * n[0], x * u[1] + y * n[1]]))); }
 
   for (const p of plan) {
     if (p.keep) continue;
@@ -710,7 +726,7 @@ export async function editText(doc, page, model, lines, o) {
     if (segs.length) out += emitSegments(edit, tg, segs, u, n);
     edit.put(tg, out);
   }
-  if (removeAll || ds || dt) touchLinks(edit, lines, removeAll ? null : [dx, dy]);
+  if (o.text !== undefined) for (const l of touched) if (l.boxes.length && !l.kept) { const t = newTarget(edit.ctx, l.d, was.get(l), l.now || ''); if (t) { l.uri = t; report.link = t.replace(/^(mailto|tel):/i, ''); } }
   // Le texte prend plus de place qu'avant : la suite de la colonne se décale si elle le peut
   const used = plan.filter((p) => p.keep || p.from !== undefined || p.atoms.length), lastI = used.length ? Math.max(...used.map((p) => p.i)) : 0;
   const longer = removeAll ? 0 : lines[lines.length - 1].t - (lineT(lastI) - dt);
@@ -718,6 +734,7 @@ export async function editText(doc, page, model, lines, o) {
     const r = pushDown(edit, model, lines, longer, { a: boxL, b: Math.max(boxR, boxL + 1) });
     if (!r.ok) report.overflow = true;
   }
+  commitLinks(edit);
   return { page: edit.finish(), anchor: top, report };
 }
 
@@ -730,33 +747,54 @@ function restoreSteps(list, old, k = 1) {
   }
 }
 
-/** Liens cliquables posés sur le texte : supprimés ou déplacés avec lui. */
-function touchLinks(edit, lines, move) {
-  const { ctx, page } = edit;
-  const an = get(ctx, page, 'Annots');
-  if (!(an instanceof PDFArray)) return;
-  const { u, n } = lines[0];
-  const pts = [];
-  for (const L of lines) for (const [s, t] of [[L.s0, L.t - 0.35 * L.em], [L.s1, L.t + 1.05 * L.em]]) pts.push([s * u[0] + t * n[0], s * u[1] + t * n[1]]);
-  const b = bboxOf(pts), tol = 0.3 * lines[0].em + 1;
-  const list = []; let changed = false;
-  for (let i = 0; i < an.size(); i++) {
-    const r = an.get(i), d = deref(ctx, r);
-    if (d instanceof PDFDict && nameOf(get(ctx, d, 'Subtype')) === 'Link') {
-      const q = numsOf(ctx, get(ctx, d, 'Rect'));
-      const x0 = q && Math.min(q[0], q[2]), x1 = q && Math.max(q[0], q[2]), y0 = q && Math.min(q[1], q[3]), y1 = q && Math.max(q[1], q[3]);
-      if (q && x0 >= b[0] - tol && x1 <= b[2] + tol && y0 >= b[1] - tol && y1 <= b[3] + tol) {
-        changed = true;
-        if (!move) continue;
-        const nd = d.clone(); nd.set(N('Rect'), ctx.obj([x0 + move[0], y0 + move[1], x1 + move[0], y1 + move[1]])); nd.delete(N('QuadPoints'));
-        list.push(ctx.register(nd)); continue;
-      }
-    }
-    list.push(r);
+/* Liens cliquables : ils suivent leur texte (position, longueur, suppression). */
+function pageLinks(edit) {
+  if (edit.links) return edit.links;
+  const { ctx } = edit, an = get(ctx, edit.page, 'Annots'), out = [];
+  if (an instanceof PDFArray) for (let i = 0; i < an.size(); i++) {
+    const d = deref(ctx, an.get(i)); if (!(d instanceof PDFDict) || nameOf(get(ctx, d, 'Subtype')) !== 'Link') continue;
+    const q = numsOf(ctx, get(ctx, d, 'Rect')); if (!q || q.length < 4) continue;
+    out.push({ i, d, r: [Math.min(q[0], q[2]), Math.min(q[1], q[3]), Math.max(q[0], q[2]), Math.max(q[1], q[3])], boxes: null });
   }
-  if (!changed) return;
-  edit.out = edit.out || page.clone();
-  edit.out.set(N('Annots'), ctx.obj(list));
+  return (edit.links = out);
+}
+const linksAt = (edit, x, y, tol = 1) => pageLinks(edit).filter((l) => x >= l.r[0] - tol && x <= l.r[2] + tol && y >= l.r[1] - tol && y <= l.r[3] + tol);
+
+/** Liens posés sur des lignes déplacées telles quelles. */
+function shiftLinks(edit, lines, dx, dy) {
+  const { u, n } = lines[0];
+  for (const L of lines) for (const c of L.chars) {
+    if (!c.g || c.ch === ' ') continue;
+    const s = c.g.s + c.g.adv / 2, t = L.t + 0.3 * L.em;
+    for (const l of linksAt(edit, s * u[0] + t * n[0], s * u[1] + t * n[1])) if (!l.boxes) l.boxes = [[l.r[0] + dx, l.r[1] + dy, l.r[2] + dx, l.r[3] + dy]];
+  }
+}
+
+/** Écrit les annotations mises à jour dans la page. */
+function commitLinks(edit) {
+  const { ctx, page } = edit, ch = (edit.links || []).filter((l) => l.boxes || l.uri);
+  if (!ch.length) return;
+  const by = new Map(ch.map((l) => [l.i, l])), an = get(ctx, page, 'Annots'), list = [];
+  for (let i = 0; i < an.size(); i++) {
+    const l = by.get(i); if (!l) { list.push(an.get(i)); continue; }
+    for (const b of l.boxes || [l.r]) {
+      const d = l.d.clone(); d.set(N('Rect'), ctx.obj(b.map((v) => Math.round(v * 100) / 100))); d.delete(N('QuadPoints')); d.delete(N('NM'));
+      if (l.uri) { const A = get(ctx, d, 'A').clone(); A.set(N('URI'), PDFHexString.of(hex(new TextEncoder().encode(l.uri)))); d.set(N('A'), A); }
+      list.push(ctx.register(d));
+    }
+  }
+  edit.out = edit.out || page.clone(); edit.out.set(N('Annots'), ctx.obj(list));
+}
+
+/** Adresse à jour quand le texte du lien était l'adresse elle-même (courriel, site, téléphone). */
+function newTarget(ctx, d, before, after) {
+  const A = get(ctx, d, 'A'); if (!(A instanceof PDFDict) || nameOf(get(ctx, A, 'S')) !== 'URI') return null;
+  const v = get(ctx, A, 'URI'), uri = v && v.asBytes ? new TextDecoder().decode(v.asBytes()) : ''; if (!uri) return null;
+  const o = before.trim(), n = after.trim(); if (o.length < 4 || !n || o === n) return null;
+  const digits = (x) => x.replace(/\D/g, '');
+  if (/^tel:/i.test(uri) && digits(o).length > 5 && digits(uri).endsWith(digits(o).replace(/^0/, '')) && digits(n).length > 5) return 'tel:' + n.replace(/[^\d+]/g, '');
+  const at = uri.toLowerCase().indexOf(o.toLowerCase()); if (at < 0 || /\s/.test(n)) return null;
+  return uri.slice(0, at) + n + uri.slice(at + o.length);
 }
 
 /* ------------------------------------------------------------------ */

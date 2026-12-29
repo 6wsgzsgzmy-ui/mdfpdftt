@@ -4,6 +4,7 @@ import { EditableDoc } from './doc.js';
 import { FAMILY, matchFamily } from './appfonts.js';
 import { hexOf } from './color.js';
 import * as E from './edit.js';
+import * as A from './annots.js';
 import { joinLines, unitQuad } from './layout.js';
 import { apply } from './obj.js';
 
@@ -94,7 +95,8 @@ export class Session {
       return { id: im.id, kind: 'image', quad: upright(q), box: vis, cropped, w: im.w, h: im.h, mask: im.mask, background: (vis[2] - vis[0]) * (vis[3] - vis[1]) > 0.8 * area };
     }).filter((im) => im.box[2] - im.box[0] > 1.5 && im.box[3] - im.box[1] > 1.5);
     const covers = m.it.covers.map((c, id) => ({ id, kind: 'cover', quad: boxQuad(E.bbox(c.quad.map(V))) }));
-    return { key, w: g.w, h: g.h, units, images, covers, scan: images.some((x) => x.background) && !units.some((u) => !u.scan) };
+    const annots = A.listAnnots(doc, doc.pages[i].dict, g);
+    return { key, w: g.w, h: g.h, units, images, covers, annots, scan: images.some((x) => x.background) && !units.some((u) => !u.scan) };
   }
 
   /** Texte de tout le bloc auquel appartient une ligne (retours compris). */
@@ -120,6 +122,13 @@ export class Session {
       case 'addImage': return E.addImage(doc, page, m, op.file, M(op.quad));
       case 'cover': return E.addCover(doc, page, m, op.quad, op.color || this.sample(key, E.bbox(op.quad), true).bg);
       case 'moveCover': return E.changeCover(doc, page, m, m.it.covers[op.cover], op.quad, op.color || this.sample(key, E.bbox(op.quad), true).bg);
+      case 'removeAnnot': return { page: A.removeAnnot(doc, page, op.annot) };
+      case 'moveAnnot': return { page: A.moveAnnot(doc, page, g, op.annot, op.quad) };
+      case 'freeText': { // annotation de texte -> vrai texte de la page
+        const p = A.removeAnnot(doc, page, op.annot); return E.addText(doc, p, m, op);
+      }
+      case 'check': return { page: page.clone(), objs: A.toggleCheck(doc, page, op.annot) };
+      case 'field': { const r = await A.fillField(doc, page, op.annot, op.text); return { page: page.clone(), objs: r.objs, report: { missing: r.missing } }; }
       case 'removeCover': return E.changeCover(doc, page, m, m.it.covers[op.cover], null);
       default: throw fail('operation');
     }
@@ -135,7 +144,7 @@ export class Session {
     const r = await this.compute(key, op);
     if (!r || !r.page) return { changed: false, report: r ? r.report : null };
     const doc = this.doc, i = this.at(key);
-    doc.commit(doc.setPage(i, r.page), label || op.type);
+    doc.commit(doc.setPage(i, r.page), label || op.type, r.objs);
     let select = null;
     if (r.anchor) {
       const m = doc.model(i); let bd = 4;
@@ -143,7 +152,8 @@ export class Session {
     } else if (/Image$/.test(op.type) && op.type !== 'removeImage') {
       const m = await this.model(key), b = E.bbox(op.quad); let bd = 6;
       for (const im of m.images) { const c = E.bbox(im.quad), d = Math.abs(c[0] - b[0]) + Math.abs(c[1] - b[1]) + Math.abs(c[2] - b[2]) + Math.abs(c[3] - b[3]); if (d < bd) { bd = d; select = { kind: 'image', id: im.id }; } }
-    } else if (/cover$/i.test(op.type) && op.quad) { const n = doc.model(i).it.covers.length; select = { kind: 'cover', id: op.type === 'cover' ? n - 1 : op.cover }; }
+    } else if (op.type === 'moveAnnot') select = { kind: 'annot', id: op.annot };
+    else if (/cover$/i.test(op.type) && op.quad) { const n = doc.model(i).it.covers.length; select = { kind: 'cover', id: op.type === 'cover' ? n - 1 : op.cover }; }
     return { changed: true, report: r.report || null, select, ...this.state() };
   }
 
@@ -151,7 +161,8 @@ export class Session {
   async preview(key, op, scale, rect) {
     const r = await this.compute(key, op);
     if (!r || !r.page) return { image: this.render(key, scale, rect), report: r ? r.report : null };
-    const o = this.P.open(this.doc.renderBytes(r.page));
+    const put = (k) => { for (const x of r.objs || []) this.doc.ctx.assign(x[0], x[k]); };
+    put(2); let o; try { o = this.P.open(this.doc.renderBytes(r.page)); } finally { put(1); }
     try { return { image: rect ? this.P.render(o, 0, scale, ...rect) : this.P.render(o, 0, scale), report: r.report || null }; } finally { this.P.close(o); }
   }
 

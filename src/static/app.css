@@ -105,7 +105,7 @@ h1, h2, p, ul { margin: 0; padding: 0; }
 @keyframes eclair { 0% { opacity: 0; } 22%, 45% { opacity: 1; } 100% { opacity: 0; } }
 .sel { position: absolute; transform-origin: 0 0; outline: 2px solid var(--crayon); background: color-mix(in srgb, var(--crayon) 10%, transparent); touch-action: none; cursor: grab; }
 .sel::before { content: ""; position: absolute; inset: -9px; }
-.sel.image, .sel.cover { background: none; }
+.sel.image, .sel.cover, .sel.annot { background: none; }
 .sel.cover.draft { background: color-mix(in srgb, var(--crayon) 25%, transparent); }
 .sel.drag { cursor: grabbing; background: none; }
 .sel.live { background: none; outline-style: dashed; outline-width: 1.5px; pointer-events: none; }
