@@ -162,6 +162,8 @@ function firstWordWidth(L) {
   return end ? end.s + end.adv - L.s0 : 0;
 }
 
+const addedTag = (l) => (l.glyphs[0].show.marks || []).find((m) => m.tag === 'MDFtexte') || null;
+
 /** Construit lignes, blocs et unités modifiables. */
 export function buildLayout(it, geom) {
   const runs = makeRuns(it.shows);
@@ -307,10 +309,12 @@ export function buildLayout(it, geom) {
       A.soft = soft; A.hyph = hyph;
     }
     let cur = null;
-    for (const l of L) {
+    for (const [i, l] of L.entries()) {
       if (!cur) { cur = { lines: [], block: b }; units.push(cur); }
       cur.lines.push(l); l.unit = cur;
-      if (!l.soft) cur = null;
+      // Un texte ajouté avec l'app reste d'un seul tenant, retours à la ligne compris
+      const tag = addedTag(l);
+      if (!l.soft && !(tag && L[i + 1] && addedTag(L[i + 1]) === tag)) cur = null;
     }
   }
   for (const u of units) describe(u, all, geom, units);

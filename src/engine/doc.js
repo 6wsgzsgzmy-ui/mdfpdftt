@@ -1,5 +1,5 @@
 // Document modifiable : pages, historique d'annulation, fusion, export.
-import { PDFContext, PDFDocument, ParseSpeeds } from '@cantoo/pdf-lib';
+import { PDFContext, PDFParser } from './pdflib.js';
 import {
   N, PDFArray, PDFBool, PDFDict, PDFHexString, PDFName, PDFNull, PDFNumber, PDFRawStream, PDFRef, PDFStream, PDFString,
   deref, get, nameOf, numOf, numsOf, raw, textOf,
@@ -20,9 +20,9 @@ export class EditableDoc {
   }
 
   static async open(bytes, faces) {
-    let d;
-    try { d = await PDFDocument.load(bytes, { ignoreEncryption: true, updateMetadata: false, throwOnInvalidObject: false, parseSpeed: ParseSpeeds.Fastest }); } catch (e) { throw new Error('PARSE: ' + (e && e.message)); }
-    const doc = new EditableDoc(d.context, faces);
+    let ctx;
+    try { ctx = await PDFParser.forBytesWithOptions(bytes, Infinity, false).parseDocument(); } catch (e) { throw new Error('PARSE: ' + (e && e.message)); }
+    const doc = new EditableDoc(ctx, faces);
     doc.readPages();
     if (!doc.pages.length) throw new Error('PARSE: aucune page');
     doc.hidden = hiddenLayers(doc.ctx);

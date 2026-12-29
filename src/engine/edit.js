@@ -545,8 +545,9 @@ export async function editText(doc, page, model, lines, o) {
   const boxL = Math.min(...lines.map((l) => l.s0)), boxR = lines.length > 1 ? Math.max(...bl.map((l) => l.s1)) : lines[0].s1;
   const corners = [[geom.box[0], geom.box[1]], [geom.box[2], geom.box[1]], [geom.box[2], geom.box[3]], [geom.box[0], geom.box[3]]].map(([x, y]) => x * u[0] + y * u[1]);
   const pl = Math.min(...corners), pr = Math.max(...corners), mR = Math.max(6, Math.min(28, pr - boxR)), mL = Math.max(6, Math.min(28, boxL - pl));
-  const cen = lines.length > 1 && align === 'center' ? med(bl.map((l) => (l.s0 + l.s1) / 2)) : (boxL + boxR) / 2;
-  const single = lines.length === 1;
+  const cen = lines.length > 1 && align === 'center' && !o.align ? med(bl.map((l) => (l.s0 + l.s1) / 2)) : (boxL + boxR) / 2;
+  // Sans retour automatique (ligne seule, adresse, liste), la ligne peut s'étendre jusqu'à la marge de la page
+  const single = !lines.some((l, i) => l.soft && i < lines.length - 1);
   const leftOf = (i, paraStart, atom) => {
     if (!paraStart) return contLeft;
     if (i === 0) return first;
@@ -799,7 +800,7 @@ export async function addText(doc, page, model, o) {
   });
   if (!segs.length) return report.missing.length ? { page: null, report } : null;
   const tg = { c: it.root, pos: null, gs: { ctm: IDENT, clip: null, ca: 1 } };
-  edit.put(tg, emitSegments(edit, tg, segs, u, n));
+  edit.put(tg, '/MDFtexte BMC\n' + emitSegments(edit, tg, segs, u, n) + '\nEMC');
   return { page: edit.finish(), anchor: top, report };
 }
 

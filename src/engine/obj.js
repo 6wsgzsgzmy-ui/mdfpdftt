@@ -2,7 +2,7 @@
 import {
   PDFArray, PDFDict, PDFHexString, PDFName, PDFNumber, PDFRawStream, PDFRef, PDFStream, PDFString, PDFBool, PDFNull,
   decodePDFRawStream,
-} from '@cantoo/pdf-lib';
+} from './pdflib.js';
 
 export { PDFArray, PDFDict, PDFHexString, PDFName, PDFNumber, PDFRawStream, PDFRef, PDFStream, PDFString, PDFBool, PDFNull };
 

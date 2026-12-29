@@ -4,6 +4,7 @@ import { EditableDoc } from './doc.js';
 import { FAMILY, matchFamily } from './appfonts.js';
 import { hexOf } from './color.js';
 import * as E from './edit.js';
+import { joinLines, unitQuad } from './layout.js';
 import { apply } from './obj.js';
 
 const fail = (code, message) => Object.assign(new Error(message || code), { code });
@@ -83,7 +84,7 @@ export class Session {
     const units = m.units.map((u) => ({
       id: u.id, kind: 'text', quad: u.quad, text: u.text, size: u.style.em, color: hexOf(u.style.fill.rgb), align: u.align,
       font: u.style.font.label, key: matchFamily(u.style.font), bold: u.style.bold, italic: u.style.italic,
-      lines: u.lines.map((l) => ({ text: l.text, quad: E.lineQuad(l, g) })), block: u.block.lines.length, scan: u.invisible, rtl: u.rtl, unknown: u.unknown,
+      lines: u.lines.map((l) => ({ text: l.text, quad: E.lineQuad(l, g) })), block: u.block.lines.length, blockQuad: u.block.lines.length > u.lines.length ? unitQuad(u.block.lines, g) : null, scan: u.invisible, rtl: u.rtl, unknown: u.unknown,
     })).filter((u) => u.quad.some(([x, y]) => x > -20 && y > -20 && x < g.w + 20 && y < g.h + 20));
     const images = m.it.images.filter((im) => !im.hidden && im.quad).map((im) => {
       const q = im.quad.map(V), b = E.bbox(q);
@@ -95,6 +96,9 @@ export class Session {
     const covers = m.it.covers.map((c, id) => ({ id, kind: 'cover', quad: boxQuad(E.bbox(c.quad.map(V))) }));
     return { key, w: g.w, h: g.h, units, images, covers, scan: images.some((x) => x.background) && !units.some((u) => !u.scan) };
   }
+
+  /** Texte de tout le bloc auquel appartient une ligne (retours compris). */
+  async blockText(key, unit) { const m = (await this.edit()).model(this.at(key)); return joinLines(m.units[unit].block.lines); }
 
   // --- modifications
   async compute(key, op) {

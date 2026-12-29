@@ -1,0 +1,17 @@
+{
+  "name": "Modif PDF",
+  "short_name": "Modif PDF",
+  "description": "Modifier le texte et les images d’un PDF, fusionner des PDF, même hors ligne.",
+  "lang": "fr",
+  "start_url": "./",
+  "scope": "./",
+  "id": "./",
+  "display": "standalone",
+  "background_color": "#f5f8fa",
+  "theme_color": "#f5f8fa",
+  "icons": [
+    { "src": "icons/icon-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "icons/icon-512.png", "sizes": "512x512", "type": "image/png" },
+    { "src": "icons/icon-maskable.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ]
+}
