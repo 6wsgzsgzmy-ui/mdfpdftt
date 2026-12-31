@@ -67,8 +67,8 @@ class Scanner {
     if (this.over || !this.live) return; const t0 = performance.now(), next = (ms) => { this.timer = setTimeout(() => this.loop(), ms); };
     if (this.held) { next(60); return; }
     // iOS laisse parfois la vidéo noire ou figée, surtout au retour dans l'app : on relance.
-    if (this.cam.idle > 3000) { this.live = false; if (this.tries++ < 2) this.power(); else this.problem('figee'); return; }
-    const f = this.cam.small(); if (!f) { next(80); return; }
+    const f = this.cam.small(); if (this.cam.idle > 3500) { this.live = false; if (this.tries++ < 2) this.power(); else this.problem('figee'); return; }
+    if (!f) { next(80); return; }
     watch('track', { data: f.data.buffer, w: f.w, h: f.h, last: this.taken }, [f.data.buffer]).then((r) => this.see(r)).catch((e) => console.warn(e)).finally(() => next(Math.max(15, 75 - (performance.now() - t0))));
   }
   see(r) {

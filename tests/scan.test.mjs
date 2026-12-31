@@ -51,6 +51,9 @@ test('remet la page dans le sens de la lecture', () => {
 });
 test('quarts de tour réversibles', () => { const a = sheet().d, b = turn(a, 620, 877, 1), c = turn(b.data, b.w, b.h, 3); assert.deepEqual([c.w, c.h], [620, 877]); assert.deepEqual(Buffer.from(c.data.buffer), Buffer.from(a.buffer)); });
 test('la fermeture efface les traits fins et garde les aplats', () => { const w = 60, h = 40, a = new Uint8Array(w * h).fill(200); for (let y = 0; y < h; y++) a[y * w + 20] = 10; for (let y = 5; y < 35; y++) for (let x = 35; x < 55; x++) a[y * w + x] = 30; const c = closing(a, w, h, 3); assert.equal(c[20 * w + 20], 200); assert.equal(c[20 * w + 45], 30); });
+test('aucune image, même minuscule ou unie, ne bloque le traitement', { timeout: 20000 }, () => {
+  for (const [w, h] of [[8, 8], [9, 300], [300, 9], [64, 64]]) for (const v of [0, 128, 255]) { const d = new Uint8ClampedArray(w * h * 4).fill(v); findPage(d, w, h); upright(d, w, h); for (const look of ['couleur', 'gris', 'nb', 'photo']) enhance(d.slice(), w, h, look); snap(d, w, h, [[0, 0], [w, 0], [w, h], [0, h]]); }
+});
 test('PDF d\u2019un scan : lisible par PDFium, bon format, titre accentué', async () => {
   const w = 1240, h = 1754, g = new Uint8Array((w / 2) * h).fill(255); for (let y = 200; y < 260; y++) g.fill(0, y * w / 2 + 60, y * w / 2 + 400);
   const pdf = makePdf([{ kind: 'gris4', bytes: new Uint8Array(deflateSync(g)), w, h }, { kind: 'gris4', bytes: new Uint8Array(deflateSync(g)), w: 1240, h: 1754 }], 'Été 2026 (n° 4)'), P = await Pdfium.create(new Uint8Array(readFileSync(new URL('../pdfium.wasm', import.meta.url)))), o = P.open(pdf, '');

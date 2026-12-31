@@ -20,12 +20,12 @@ export class Camera {
     const fits = (w, h) => caps.width && caps.height && caps.width.max >= w && caps.height.max >= h; this.size = [[4032, 3024], [3264, 2448], [3840, 2160], [2592, 1944]].find(([w, h]) => fits(w, h)) || null;
     this.canLight = !!caps.torch; this.canZoom = !!(caps.zoom && caps.zoom.max >= 2 && caps.zoom.min <= 1);
     this.shutter = null; if (!this.frames) { try { this.shutter = new ImageCapture(this.track); } catch { this.frames = true; } }
-    this.video.srcObject = st; try { await this.video.play(); } catch (e) { if (e.name !== 'AbortError') console.warn(e); }
+    this.video.srcObject = st; try { await Promise.race([this.video.play(), new Promise((r) => setTimeout(r, 2500))]); } catch (e) { if (e.name !== 'AbortError') console.warn(e); } if (turn !== this.turn) return false;
     this.beat(turn); if (this.light) this.setLight(true); if (this.zoom !== 1) this.setZoom(this.zoom); return true;
   }
   stop() { this.turn++; if (this.stream) for (const t of this.stream.getTracks()) t.stop(); this.stream = this.track = this.shutter = null; if (this.video.srcObject) this.video.srcObject = null; }
 
-  /** Note l'arrivée de chaque image : une vidéo figée ou noire se voit au temps écoulé. */
+  /** Note l'arrivée de chaque image : une vidéo figée se voit au temps écoulé. */
   beat(turn) {
     this.last = performance.now(); const v = this.video; if (!v.requestVideoFrameCallback) { v.ontimeupdate = () => { this.last = performance.now(); }; return; }
     const tick = () => { if (turn !== this.turn) return; this.last = performance.now(); v.requestVideoFrameCallback(tick); }; v.requestVideoFrameCallback(tick);
@@ -39,7 +39,9 @@ export class Camera {
   small(max = 360) {
     const v = this.video, W = v.videoWidth, H = v.videoHeight; if (!W || v.readyState < 2) return null;
     const k = max / Math.max(W, H), w = Math.round(W * k), h = Math.round(H * k), c = this.mini; if (c.width !== w || c.height !== h) { c.width = w; c.height = h; }
-    this.g.imageSmoothingQuality = 'medium'; this.g.drawImage(v, 0, 0, w, h); return { data: this.g.getImageData(0, 0, w, h).data, w, h };
+    this.g.imageSmoothingQuality = 'medium'; this.g.drawImage(v, 0, 0, w, h); const d = this.g.getImageData(0, 0, w, h).data;
+    // Une image vivante a toujours un peu de grain qui bouge ; une vidéo figée, non.
+    let sum = 0; for (let i = 0; i < d.length; i += 397) sum = (sum * 31 + d[i]) | 0; if (sum !== this.sum) { this.sum = sum; this.last = performance.now(); } return { data: d, w, h };
   }
 
   /** Image entière de la vidéo, en pixels : secours d'une photo ratée. */

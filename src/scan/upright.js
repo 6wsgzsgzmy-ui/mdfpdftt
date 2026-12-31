@@ -11,7 +11,7 @@ function inkOf(rgba, W, H, max = 1100) {
 function rhythm({ v, w, h }) {
   const B = 14; let e = 0, m = 0;
   for (let b = 0; b < B; b++) {
-    const a = Math.round(b * w / B), z = Math.round((b + 1) * w / B), p = new Float32Array(h); for (let y = 0; y < h; y++) { let s = 0; for (let x = a; x < z; x++) s += v[y * w + x]; p[y] = s / (z - a); }
+    const a = Math.round(b * w / B), z = Math.round((b + 1) * w / B), p = new Float32Array(h); for (let y = 0; y < h; y++) { let s = 0; for (let x = a; x < z; x++) s += v[y * w + x]; p[y] = s / Math.max(1, z - a); }
     // Les grands aplats et les filets pleins ne disent rien du sens de lecture.
     for (let y = 2; y < h; y++) if (p[y] < 0.6 && p[y - 2] < 0.6) { const d = p[y] - p[y - 2]; e += d * d; m += p[y]; }
   }
@@ -27,9 +27,9 @@ function gaps({ v, w, h }) {
 function headroom({ v, w, h }) {
   const B = 10; let up = 0, down = 0, lines = 0, left = 0, right = 0;
   for (let b = 0; b < B; b++) {
-    const a = Math.round(b * w / B), z = Math.round((b + 1) * w / B), p = new Float32Array(h); for (let y = 0; y < h; y++) { let s = 0; for (let x = a; x < z; x++) s += v[y * w + x]; p[y] = s / (z - a); }
+    const a = Math.round(b * w / B), z = Math.round((b + 1) * w / B), p = new Float32Array(h); for (let y = 0; y < h; y++) { let s = 0; for (let x = a; x < z; x++) s += v[y * w + x]; p[y] = s / Math.max(1, z - a); }
     for (let y = 0; y < h;) {
-      if (p[y] < 0.012) { y++; continue; }
+      if (!(p[y] >= 0.012)) { y++; continue; }
       let e = y, top = 0; while (e < h && p[e] >= 0.012) { if (p[e] > top) top = p[e]; e++; }
       const t = e - y;
       // Une ligne de texte : ni un filet, ni un bloc.
