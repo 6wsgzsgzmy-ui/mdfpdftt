@@ -30,7 +30,7 @@ export async function withPassword(name, run) {
   }
 }
 
-export const cleanName = (n) => n.replace(/\.(pdf|jpe?g|png|heic|heif|webp|gif)$/i, '').replace(/[\\/:*?"<>|]+/g, ' ').trim() || 'Document';
+export const cleanName = (n) => n.replace(/\.(pdf|jpe?g|png|heic|heif|webp|gif)$/i, '').replace(/[\\/:*?"<>|\s]+/g, ' ').trim() || 'Document';
 
 /** Importe un PDF dans l'app et renvoie son identifiant. */
 export async function importFile(file, folder) {
@@ -49,7 +49,6 @@ export async function addDoc(name, bytes, pages, plain = false, folder = null) {
 
 export const isPdf = (f) => /\.pdf$/i.test(f.name) || f.type === 'application/pdf';
 export const isPicture = (f) => /^image\//.test(f.type) || /\.(jpe?g|png|heic|heif|webp|gif)$/i.test(f.name);
-export const pickPdf = async (multiple) => { const f = await pickFiles('application/pdf,.pdf', multiple), ok = f.filter(isPdf); if (f.length && !ok.length) toast('Choisissez un fichier PDF.'); return ok; };
 /** PDF et images, au choix. */
 export const pickAny = async (multiple) => { const f = await pickFiles('application/pdf,.pdf,image/*', multiple), ok = f.filter((x) => isPdf(x) || isPicture(x)); if (f.length && !ok.length) toast('Choisissez un PDF ou une image.'); return ok; };
 
@@ -58,22 +57,24 @@ async function deliver(files, how) {
   if (how === 'partage') { await navigator.share({ files }); return; }
   for (const [i, f] of files.entries()) { if (i) await new Promise((r) => setTimeout(r, 350)); const u = URL.createObjectURL(f), a = h('a', { href: u, download: f.name }); document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(u), 60000); }
 }
+/** Dans une app web posée sur l'écran d'accueil, iOS ouvre un téléchargement sur un écran sans retour : on s'en tient au partage. */
+const installed = navigator.standalone === true;
 const shareable = (files) => !!(navigator.canShare && navigator.canShare({ files }));
 /** Deux boutons communs aux feuilles de partage. `files()` donne les fichiers prêts. */
 function outlets(files, close, before = () => {}) {
   const go = h('button', { type: 'button', class: 'big primary', disabled: true }, icon('share'), h('span', {}, 'Partager ou enregistrer'));
-  const dl = h('button', { type: 'button', class: 'big', disabled: true }, icon('folder'), h('span', {}, 'Télécharger'));
-  go.addEventListener('click', async () => { before(); try { await deliver(files(), 'partage'); close(true); } catch (e) { if (e.name !== 'AbortError') toast('Le partage n\u2019a pas abouti. Essayez « Télécharger ».'); } });
+  const dl = h('button', { type: 'button', class: 'big', disabled: true }, icon('folder'), h('span', {}, 'Télécharger')); dl.hidden = installed;
+  go.addEventListener('click', async () => { before(); try { await deliver(files(), 'partage'); close(true); } catch (e) { if (e.name !== 'AbortError') toast(installed ? 'Le partage n\u2019a pas abouti. Réessayez.' : 'Le partage n\u2019a pas abouti. Essayez « Télécharger ».'); } });
   dl.addEventListener('click', () => { before(); deliver(files(), 'copie'); close(true); });
-  const ready = (on) => { dl.disabled = !on; if (!on) { go.disabled = true; return; } const can = shareable(files()); go.disabled = !can; go.hidden = !can; dl.classList.toggle('primary', !can); };
+  const ready = (on) => { dl.disabled = !on; if (!on) { go.disabled = true; return; } const can = shareable(files()); go.disabled = !can; go.hidden = !can; dl.hidden = can && installed; dl.classList.toggle('primary', !can); };
   return { go, dl, ready };
 }
 
 /**
  * Partage ou enregistrement d'un document, en PDF ou en JPEG : la feuille de partage d'iOS propose « Enregistrer dans Fichiers » et « Enregistrer l'image ».
- * `make` : { pdf(), jpeg() } prépare les octets, seulement quand le format est choisi.
+ * `make` : { pdf(), jpeg() } prépare les octets, seulement quand le format est choisi. `text` ouvre le texte du document.
  */
-export function shareSheet(name, make, { onName = () => {}, note, first = 'pdf', pages = 1 } = {}) {
+export function shareSheet(name, make, { onName = () => {}, note, first = 'pdf', pages = 1, text = null } = {}) {
   return sheet('Partager ou enregistrer', (close) => {
     const inp = h('input', { type: 'text', value: name, 'aria-label': 'Nom du fichier', enterkeyhint: 'done', autocomplete: 'off', spellcheck: 'false' }), size = h('p', { class: 'muted', role: 'status' }), more = h('p', { class: 'muted', hidden: true }), done = {}; let kind = first;
     const files = () => { const n = cleanName(inp.value); return kind === 'pdf' ? [new File([done.pdf], n + '.pdf', { type: 'application/pdf' })] : done.jpeg.map((b, i, a) => new File([b.bytes], (a.length > 1 ? `${n} - page ${i + 1}` : n) + '.jpg', { type: 'image/jpeg' })); };
@@ -84,7 +85,7 @@ export function shareSheet(name, make, { onName = () => {}, note, first = 'pdf',
       if (kind !== k) return; const t = files(), total = t.reduce((s, f) => s + f.size, 0); size.textContent = t.length > 1 ? `${t.length} images, une par page, ${fmtSize(total)}` : fmtSize(total); out.ready(true); const m = k === 'pdf' && note && note(); if (m) { more.textContent = m; more.hidden = false; }
     };
     inp.addEventListener('keydown', (e) => { if (e.key === 'Enter') inp.blur(); }); prepare(kind);
-    return [h('label', { class: 'field' }, h('span', {}, 'Nom du fichier'), inp), segment('Format', [['pdf', 'PDF'], ['jpeg', pages > 1 ? 'Images JPEG' : 'Image JPEG']], kind, prepare), size, more, out.go, out.dl];
+    return [h('label', { class: 'field' }, h('span', {}, 'Nom du fichier'), inp), segment('Format', [['pdf', 'PDF'], ['jpeg', pages > 1 ? 'Images JPEG' : 'Image JPEG']], kind, prepare), size, more, out.go, out.dl, text && h('button', { type: 'button', class: 'link mid', on: { click: () => { close(); text(); } } }, 'Voir et copier le texte')];
   });
 }
 /** Partage de plusieurs documents, chacun dans son format. `make(step)` renvoie les fichiers. */

@@ -1,6 +1,7 @@
 // Documents conservés sur l'appareil (IndexedDB) : rien n'est envoyé ailleurs.
 // « docs » : les PDF (sans `kind`), les pages en JPEG (`kind: 'images'`) et les dossiers (`kind: 'dossier'`).
-// « data » : leurs octets. Un PDF est rangé sous son identifiant, une image sous « document/page/src » ou « /out ».
+// « data » : leurs octets. Un PDF est rangé sous son identifiant, une image sous « document/page/src » ou « /out »,
+// le texte reconnu d'une page sous « document/page/texte », et le texte d'un document, pour la recherche, sous « document/texte ».
 const KEEP = 30 * 864e5; // les documents supprimés restent récupérables 30 jours
 let dbp = null;
 function db() {
@@ -29,6 +30,8 @@ export const bytes = (id) => run('data', 'readonly', (t) => t.objectStore('data'
 export const save = (doc, buf) => put(doc, buf ? [[doc.id, buf]] : []);
 /** Enregistre un document et plusieurs morceaux de données d'un coup : tout passe, ou rien. */
 export const put = (doc, pairs = [], gone = []) => run(['docs', 'data'], 'readwrite', (t) => { t.objectStore('docs').put(doc); const s = t.objectStore('data'); for (const [k, b] of pairs) s.put(b, k); for (const k of gone) s.delete(k); });
+/** Range des données annexes, sans toucher à la fiche. */
+export const keep = (pairs) => run('data', 'readwrite', (t) => { const s = t.objectStore('data'); for (const [k, b] of pairs) s.put(b, k); });
 /** Modifie des fiches sans toucher à leurs octets. */
 export const patch = (ids, change) => run('docs', 'readwrite', (t) => { const s = t.objectStore('docs'); for (const id of ids) { const r = s.get(id); r.onsuccess = () => { if (r.result) { change(r.result); s.put(r.result); } }; } });
 export const move = (ids, folder) => patch(ids, (d) => { if (folder) d.folder = folder; else delete d.folder; });
@@ -37,9 +40,9 @@ export const restore = (ids) => patch(ids, (d) => { delete d.deleted; });
 /** Efface pour de bon. */
 export const remove = (...ids) => run(['docs', 'data'], 'readwrite', (t) => { for (const id of ids) { t.objectStore('docs').delete(id); t.objectStore('data').delete(id); t.objectStore('data').delete(inside(id)); } });
 export async function copy(doc, extra) {
-  const id = newId(), pairs = doc.kind === 'images' ? doc.shots.flatMap((s) => ['src', 'out'].map((k) => `${s.id}/${k}`)) : [null], got = [];
+  const id = newId(), pairs = doc.kind === 'images' ? doc.shots.flatMap((s) => ['src', 'out', 'texte'].map((k) => `${s.id}/${k}`)) : [null], got = [];
   for (const p of pairs) { const b = await bytes(p ? `${doc.id}/${p}` : doc.id); if (b) got.push([p ? `${id}/${p}` : id, b]); }
-  await put({ ...doc, ...extra, id }, got); return id;
+  const d = { ...doc, ...extra, id }; delete d.copied; await put(d, got); return id;
 }
 /** Un dossier supprimé laisse ses documents dans « Mes documents ». */
 export const dropFolder = async (id) => { const a = await all(); await move([...a.docs, ...a.trash, ...a.drafts].filter((d) => d.folder === id).map((d) => d.id), null); await remove(id); };

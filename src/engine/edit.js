@@ -6,8 +6,9 @@ import { addSteps, dropSteps, planShift } from './flow.js';
 import { bboxOf, pageGeometry } from './interpret.js';
 import { ALIGN, markerEnd, showTag, unitQuad } from './layout.js';
 import { rgbOf } from './color.js';
+import { TAG, facesOf, fontOf, layer, place } from '../ocr/layer.js';
 import {
-  IDENT, N, PDFArray, PDFDict, PDFHexString, PDFName, PDFNumber, PDFRawStream, PDFRef, apply, concat, deref, fmt, fmtM, get, invert, latin1, mul, nameOf, numsOf, pdfName,
+  IDENT, N, PDFArray, PDFDict, PDFHexString, PDFNumber, PDFRawStream, apply, concat, deref, fmt, fmtM, get, invert, latin1, mul, nameOf, numsOf, pdfName,
 } from './obj.js';
 
 const med = (a) => { const s = a.slice().sort((x, y) => x - y); return s.length ? s[s.length >> 1] : 0; };
@@ -518,7 +519,7 @@ export async function editText(doc, page, model, lines, o) {
   const align = o.align || o.autoAlign || 'left';
   const restyled = k !== 1 || o.face !== undefined || o.bold !== undefined || o.italic !== undefined;
   const moved = !!(ds || dt), realigned = !!(o.align && o.align !== o.autoAlign);
-  const cosmetic = !!(o.color || moved || o.scan);
+  const cosmetic = !!(o.color || moved), touch = !!o.scan && o.text !== undefined && !removeAll && !restyled && !realigned && !cosmetic; // retouche d'un scan : l'image reste, sauf sous les mots changés
 
   // --- correspondances
   let map, prefix, suffix;
@@ -546,9 +547,10 @@ export async function editText(doc, page, model, lines, o) {
     if (!r) {
       r = { ...st, size: st.size * k, em: st.em * k };
       if (o.color) r.color = o.color;
-      if (o.scan) { r.Tr = 0; r.color = o.color || o.scan.fg; }
       const nb = o.bold !== undefined && o.bold !== st.bold, ni = o.italic !== undefined && o.italic !== st.italic;
-      if (o.face !== undefined || nb || ni) {
+      if (o.scan) { // le calque d'un scan n'a pas de vraie police : on écrit dans celle de l'app qui lui ressemble
+        r.Tr = 0; r.color = o.color || o.scan.fg; r.Tz = 1; r.Tc = 0; r.Tw = 0; if (!st.app) r.want = faceId(o.face || o.scan.face || 'arimo', o.bold ?? st.bold, o.italic ?? st.italic);
+      } else if (o.face !== undefined || nb || ni) {
         const nf = near.get(st.pdf);
         r.want = faceId(o.face || nf.key, o.bold ?? (st.bold || !!(nf && nf.bold)), o.italic ?? st.italic);
       }
@@ -622,7 +624,7 @@ export async function editText(doc, page, model, lines, o) {
       j++; continue;
     }
     const enc = st.want ? null : encodeDoc(st, ch);
-    const lift = e && e.g ? (e.g.t - lines[e.line].t) * k : src[j].e.g && src[j].e.g.em < 0.85 * lines[src[j].e.line].em && oi < 0 ? (src[j].e.g.t - lines[src[j].e.line].t) * k : 0;
+    const lift = o.scan ? 0 : e && e.g ? (e.g.t - lines[e.line].t) * k : src[j].e.g && src[j].e.g.em < 0.85 * lines[src[j].e.line].em && oi < 0 ? (src[j].e.g.t - lines[src[j].e.line].t) * k : 0;
     atoms.push({ ch, st, i0: oi, i1: oi, j, deco, links, lift, enc, nb: ch === '\u00a0' || ch === '\u202f', draw: enc ? [{ st, bytes: enc.bytes, w: adv({ ...st, Tc: 0 }, enc.w), ds: 0, dt: lift }] : null, nat: enc ? adv(st, enc.w) : 0, vis: enc ? adv({ ...st, Tc: 0 }, enc.w) : 0 });
     j++;
   }
@@ -743,9 +745,9 @@ export async function editText(doc, page, model, lines, o) {
       const a = atoms[q];
       if (!cur.length && q > from && steady && a.i0 >= 0 && a.j >= sfx && !a.nl) {
         const ol = startOf.indexOf(a.i0);
-        if (ol > 0 && atoms.slice(q).every((x) => !x.conv)) {
+        if (ol > 0 && (touch || atoms.slice(q).every((x) => !x.conv))) {
           const shift = plan.length - ol;
-          for (let z = ol; z < lines.length; z++) plan.push({ i: z + shift, keep: stay && !shift && !tagged, from: z, para: z === ol ? para : !lines[z - 1].soft, E: lines[z].hyph });
+          for (let z = ol; z < lines.length; z++) plan.push({ i: z + shift, keep: stay && !shift && (touch || !tagged), from: z, para: z === ol ? para : !lines[z - 1].soft, E: lines[z].hyph });
           q = atoms.length; cur = null; break;
         }
       }
@@ -770,8 +772,9 @@ export async function editText(doc, page, model, lines, o) {
 
   // --- identité : un bloc modifié reste un seul bloc, distinct de ses voisins, avec son alignement et sa largeur
   const A = ALIGN.indexOf(align), wrapped = known || !single || plan.some((p) => p.atoms && !p.hard);
+  if (touch) for (const p of plan) if (p.atoms && p.i < lines.length) p.cut = cutOf(p.atoms, lines[p.i], startOf[p.i], old, align);
   const noteOf = (p, x0) => p.tag && { ...p.tag, E: p.E || 0, A, W: wrapped && !part ? (A === 2 || A === 3 ? widthMax(0) : widthMax(0) - x0 - 0.02 * lines[0].em * k) : p.tag.W, ...REST };
-  {
+  if (!touch) {
     const unit = lines[0].unit, t0 = lines[0].tag, solo = lines.every((L) => L.unit === unit), groups = [], still = [];
     for (const p of plan) { if (p.para || !groups.length) groups.push([]); groups[groups.length - 1].push(p); }
     const B = moved ? next() : lines.every((L) => L.B === lines[0].B) ? lines[0].B : 0;
@@ -794,14 +797,16 @@ export async function editText(doc, page, model, lines, o) {
 
   // --- ce qui disparaît, ce qui se redessine
   const keepLines = new Set(plan.filter((p) => p.keep).map((p) => p.from));
-  const gone = new Set(), decoGone = new Set(); let anchor = null;
+  const gone = new Set(), decoGone = new Set(), cuts = new Map(plan.filter((p) => p.cut).map((p) => [p.i, p.cut])); let anchor = null;
   lines.forEach((L, i) => {
-    if (keepLines.has(i)) return;
+    if (keepLines.has(i)) return; const c = cuts.get(i);
+    if (c) { for (let q = c.from; q < c.to; q++) if (old[q].g) for (const g of [old[q].g, ...(old[q].extra || [])]) gone.add(g); return; }
     for (const g of L.glyphs) gone.add(g);
     for (const r of L.shadows) for (const g of r.glyphs) gone.add(g);
     for (const d of decorations(it, L)) decoGone.add(d);
   });
-  if (!gone.size) return null;
+  if (!gone.size && !cuts.size) return null;
+  if (!gone.size) anchor = lines[0].chars.find((c) => c.g).g.show;
   for (const g of gone) if (!anchor || g.show.id > anchor.id) anchor = g.show;
   edit.removeGlyphs(gone);
   for (const d of decoGone) edit.removeThin(d.thin);
@@ -809,17 +814,17 @@ export async function editText(doc, page, model, lines, o) {
   const segs = [], polys = [], reach = [Infinity, -Infinity]; let top = null, box = null;
   const grow = (s, t) => { const x = s * u[0] + t * n[0], y = s * u[1] + t * n[1]; box = box ? [Math.min(box[0], x), Math.min(box[1], y), Math.max(box[2], x), Math.max(box[3], y)] : [x, y, x, y]; };
   const lineT = (i) => dt + (k !== 1 ? lines[0].t - i * lead * k : i < lines.length ? lines[i].t : lines[lines.length - 1].t - (i - lines.length + 1) * lead);
-  const drawLine = (list, x0, t, L0, mark) => {
-    let s = x0; const placed = [];
-    for (const a of list) { placed.push([a, s]); s += a.adv; }
+  const drawLine = (list, x0, t, L0, mark, lean = null) => {
+    let s = x0, off = 0, fresh_ = true; const placed = [];
+    for (const a of list) { if (lean && fresh_) off = lean(s); fresh_ = !!a.space; placed.push([a, s, off]); s += a.adv; } // sur un scan, chaque mot suit la pente de la ligne photographiée
     const lastA = list[list.length - 1];
     const x1 = lastA ? placed[placed.length - 1][1] + (lastA.vis || lastA.adv) : x0;
     const offs = [[0, 0]];
     if (L0) for (const r of L0.shadows) { const g = r.glyphs[0]; const m = L0.runs.find((q) => (q.shadows || []).includes(r)); if (m) { const f = m.glyphs[0]; const o2 = [(g.s - f.s) * k, (g.t - f.t) * k]; if (!offs.some((z) => Math.abs(z[0] - o2[0]) + Math.abs(z[1] - o2[1]) < 0.02 * L0.em) && offs.length < 5) offs.push(o2); } }
     for (const [ox, ot] of offs) {
       let seg = null;
-      for (const [a, x] of placed) for (const d of a.draw) {
-        const g = { s: x + d.ds + ox, t: t + d.dt + ot, bytes: d.bytes, w: d.w };
+      for (const [a, x, dy_] of placed) for (const d of a.draw) {
+        const g = { s: x + d.ds + ox, t: t + d.dt + ot + dy_, bytes: d.bytes, w: d.w };
         if (!seg || seg.st !== d.st || Math.abs(seg.t - g.t) > 0.004 * d.st.em) { seg = { st: d.st, t: g.t, mark, glyphs: [] }; segs.push(seg); }
         seg.glyphs.push(g);
         if (!top) top = { x: g.s * u[0] + g.t * n[0], y: g.s * u[1] + g.t * n[1] };
@@ -862,10 +867,14 @@ export async function editText(doc, page, model, lines, o) {
       const L = lines[p.from];
       const list = atoms.filter((a) => a.i0 >= 0 && !a.nl && old[a.i0].line === p.from && !old[a.i0].brk).map(dashed);
       restoreSteps(list, old);
-      drawLine(list, L.s0 + ds, lineT(p.i), L, noteOf(p, L.s0));
+      drawLine(list, L.s0 + ds, lineT(p.i), L, noteOf(p, L.s0), o.scan && leanOf(L, ds));
       continue;
     }
     if (!p.atoms.length) continue;
+    if (p.cut) {
+      const l = p.cut.atoms, sp = l.filter((a) => a.space), z = l[l.length - 1]; if (just && !p.hard && p.cut.end && sp.length) { const slack = boxR - p.cut.x - l.slice(0, -1).reduce((s, a) => s + a.adv, 0) - (z.vis || z.adv); if (Math.abs(slack) < sp.length * 0.35 * lines[0].em) for (const a of sp) a.adv += slack / sp.length; } // fin de ligne justifiée comme les autres
+      if (l.length) drawLine(l, p.cut.x, lineT(p.i), null, null, leanOf(lines[p.i])); continue;
+    }
     const L0 = lines[Math.min(p.i, lines.length - 1)];
     const lastA = p.atoms[p.atoms.length - 1];
     const width = p.atoms.slice(0, -1).reduce((s, a) => s + a.adv, 0) + (lastA.vis || lastA.adv);
@@ -876,17 +885,20 @@ export async function editText(doc, page, model, lines, o) {
       const sp = p.atoms.filter((a) => a.space); const slack = boxR - x0 - width;
       if (sp.length && slack > -0.4 * sp.length * lines[0].em * k * 0.26 && slack < sp.length * 0.9 * lines[0].em * k) for (const a of sp) a.adv += slack / sp.length;
     }
-    drawLine(p.atoms, x0 + ds, lineT(p.i), L0, noteOf(p, x0));
+    drawLine(p.atoms, x0 + ds, lineT(p.i), L0, noteOf(p, x0), o.scan && leanOf(L0, ds));
   }
 
   // --- texte d'une page numérisée : on recouvre l'image avant d'écrire
   let cover = '';
   if (o.scan) {
-    const L1 = lines, em = lines[0].em;
-    for (const L of L1) {
-      const pts = [[L.s0 - 0.12 * em, L.t - 0.27 * em], [L.s1 + 0.12 * em, L.t - 0.27 * em], [L.s1 + 0.12 * em, L.t + 0.86 * em], [L.s0 - 0.12 * em, L.t + 0.86 * em]].map(([s, t]) => [s * u[0] + t * n[0], s * u[1] + t * n[1]]);
+    const em = lines[0].em;
+    for (const [i, L] of lines.entries()) {
+      if (keepLines.has(i)) continue; const c = cuts.get(i); if (c && c.b <= c.a) continue; const [a, b] = c ? [c.a, c.b] : [L.s0 - 0.12 * em, L.s1 + 0.12 * em];
+      const ts = L.glyphs.filter((g) => g.s + g.adv > a && g.s < b).map((g) => g.t), lo = Math.min(L.t, ...ts), hi = Math.max(L.t, ...ts), pts = [[a, lo - 0.27 * em], [b, lo - 0.27 * em], [b, hi + 0.86 * em], [a, hi + 0.86 * em]].map(([s, t]) => [s * u[0] + t * n[0], s * u[1] + t * n[1]]);
       for (const p of pts) box = box ? [Math.min(box[0], p[0]), Math.min(box[1], p[1]), Math.max(box[2], p[0]), Math.max(box[3], p[1])] : [p[0], p[1], p[0], p[1]];
-      cover += poly(pts) + '\n';
+      // Une photo de page a des ombres : le cache est fait de bandes, chacune de la couleur du papier à cet endroit
+      const n_ = Math.max(1, Math.ceil((b - a) / (1.6 * em))), tones = o.scan.paper ? o.scan.paper(pts, n_) : [o.scan.bg], at = (q, z) => [0, 1].map((k_) => pts[0][k_] + (pts[1][k_] - pts[0][k_]) * q + (pts[3][k_] - pts[0][k_]) * z);
+      tones.forEach((c_, i_) => { const q = i_ / tones.length, r = Math.min(1, (i_ + 1) / tones.length + 0.4 / (b - a)); cover += `${rgbOf(c_).map((v) => fmt(v)).join(' ')} rg ${poly([at(q, 0), at(r, 0), at(r, 1), at(q, 1)])}\n`; });
     }
   }
   // Hauteur gagnée : le vide laissé plus tôt sert d'abord, puis la suite descend. Hauteur perdue : la suite remonte de ce dont on l'avait poussée.
@@ -912,7 +924,7 @@ export async function editText(doc, page, model, lines, o) {
     const tg = o.scan ? { c: it.root, pos: null, gs: { ctm: IDENT, clip: null, ca: 1 } } : edit.target(anchor, box, lines[0].em * k);
     const inv = invert(tg.gs.ctm);
     let out = '';
-    if (cover) out += `q ${rgbOf(o.scan.bg).map((v) => fmt(v)).join(' ')} rg\n${cover}Q\n`;
+    if (cover) out += `q\n${cover}Q\n`;
     if (polys.length) {
       out += 'q\n';
       for (const p of polys) {
@@ -929,6 +941,32 @@ export async function editText(doc, page, model, lines, o) {
   if (o.text !== undefined) for (const l of touched) if (l.boxes.length && !l.kept) { const t = newTarget(edit.ctx, l.d, was.get(l), l.now || ''); if (t) { l.uri = t; report.link = t.replace(/^(mailto|tel):/i, ''); } }
   commitLinks(edit);
   return { page: edit.finish(), anchor: top, report, frame };
+}
+
+/**
+ * Retouche d'une ligne de scan : les mots inchangés du début (et de la fin s'ils n'ont pas à bouger) restent dans l'image.
+ * Renvoie les atomes à écrire à partir de `x`, la zone [a, b] à recouvrir et les caractères [from, to[ à retirer du calque.
+ */
+function cutOf(atoms, L, lo, old, align) {
+  const hi = lo + L.chars.length, em = L.em, all = { atoms, x: L.s0, a: L.s0 - 0.12 * em, b: L.s1 + 0.12 * em, from: lo, to: hi }; if (align === 'center') return null;
+  let m = 0, e = lo; while (m < atoms.length && atoms[m].i0 === e) { e = atoms[m].i1 + 1; m++; }
+  if (m === atoms.length && e >= hi) return { atoms: [], x: 0, a: 0, b: 0, from: hi, to: hi }; // ligne inchangée
+  while (m > 0 && (m === atoms.length ? e < hi && !atoms[m - 1].space : !atoms[m - 1].space)) { m--; e = atoms[m].i0; } // au début d'un mot
+  let n = 0, z = hi - 1; while (n < atoms.length - m && atoms[atoms.length - 1 - n].i1 === z) { z = atoms[atoms.length - 1 - n].i0 - 1; n++; }
+  while (n > 0 && !(atoms.length - n > 0 && atoms[atoms.length - n - 1].space && (z < lo || old[z].ch === ' '))) { z = atoms[atoms.length - n].i1; n--; }
+  const at = (q) => (q < hi ? old[q].s : L.s1), wide = (l) => { let k = l.length; while (k && l[k - 1].space) k--; return l.slice(0, k).reduce((s, a, i) => s + (i === k - 1 ? a.vis || a.adv : a.adv), 0); }, inkEnd = (q) => { while (q > lo && old[q - 1].ch === ' ') q--; return q > lo ? old[q - 1].e : L.s0; };
+  if (align === 'right') { // la fin reste, le début se décale
+    if (!n) return null; const to = z + 1, mid = atoms.slice(0, atoms.length - n), w = wide(mid), gap = at(to) - inkEnd(to); return { atoms: mid, x: at(to) - Math.max(gap, 0.2 * em) - w, a: L.s0 - 0.12 * em, b: inkEnd(to) + 0.06 * em, from: lo, to };
+  }
+  if (!m && !n) return all; const x = at(e), mid = atoms.slice(m, atoms.length - n), to = z + 1;
+  if (n) { const w = wide(mid), slack = at(to) - x - w; if (!mid.length || (slack > 0.12 * em && slack < 0.46 * em)) return { atoms: mid, x, a: x - 0.06 * em, b: Math.max(x - 0.06 * em, inkEnd(to) + 0.06 * em), from: e, to }; }
+  return { atoms: atoms.slice(m), x, a: x - 0.06 * em, b: L.s1 + 0.12 * em, from: e, to: hi, end: true };
+}
+
+/** Pente d'une ligne photographiée : écart à sa hauteur moyenne, en fonction de l'abscisse. */
+function leanOf(L, ds = 0) {
+  let n = 0, a = 0, b = 0, c = 0, d = 0; for (const g of L.glyphs) { const s = g.s - L.s0, t = g.t - L.t; n++; a += s; b += t; c += s * s; d += s * t; } const v = n * c - a * a, k = v > 1e-6 ? (n * d - a * b) / v : 0, z = n ? (b - k * a) / n : 0, max = 0.3 * L.em;
+  return (s) => Math.max(-max, Math.min(max, z + k * (s - ds - L.s0)));
 }
 
 const g0nat = (g) => g.nat + g.show.Tc * g.show.Tz * Math.hypot(g.show.lin[0], g.show.lin[1]);
@@ -1139,9 +1177,14 @@ export function addImage(doc, page, model, im, to) {
   return { page: edit.finish() };
 }
 
+/** Ce qu'un cache recouvre ne doit plus pouvoir être cherché ni copié : le texte lu sur un scan est retiré dessous. */
+function hush(edit, b) {
+  const set = new Set(); for (const sh of edit.it.shows) if (sh.Tr === 3 || sh.Tr === 7) for (const g of sh.glyphs) { const l = Math.hypot(sh.lin[0], sh.lin[1]) || 1, x = g.x + (sh.lin[0] / l) * g.adv / 2 + sh.lin[2] * sh.size * 0.3, y = g.y + (sh.lin[1] / l) * g.adv / 2 + sh.lin[3] * sh.size * 0.3; if (x > b[0] && x < b[2] && y > b[1] && y < b[3]) set.add(g); }
+  if (set.size) edit.removeGlyphs(set);
+}
 /** Cache : rectangle opaque, balisé pour rester sélectionnable ensuite. */
 export function addCover(doc, page, model, quad, color) {
-  const edit = new PageEdit(doc, page, model.it), pts = quad.map(([x, y]) => apply(model.geom.fromView, x, y)), b = bboxOf(pts);
+  const edit = new PageEdit(doc, page, model.it), pts = quad.map(([x, y]) => apply(model.geom.fromView, x, y)), b = bboxOf(pts); hush(edit, b);
   edit.tail(model.it.root, coverOps(b, color) + '\n');
   return { page: edit.finish() };
 }
@@ -1149,8 +1192,24 @@ const coverOps = (b, color) => `/MDFcover BMC q ${rgbOf(color).map((v) => fmt(v)
 export function changeCover(doc, page, model, cv, quad, color) {
   const edit = new PageEdit(doc, page, model.it);
   if (!quad) edit.patch(cv.ctx, cv.start, cv.close, '');
-  else edit.patch(cv.ctx, cv.start, cv.close, coverOps(bboxOf(quad.map(([x, y]) => apply(model.geom.fromView, x, y))), color));
+  else { const b = bboxOf(quad.map(([x, y]) => apply(model.geom.fromView, x, y))); hush(edit, b); edit.patch(cv.ctx, cv.start, cv.close, coverOps(b, color)); }
   return { page: edit.finish() };
+}
+
+/* ------------------------------------------------------------------ */
+/* Texte lu sur une page numérisée                                     */
+/* ------------------------------------------------------------------ */
+/** `read` : résultat de readPage pour la page telle qu'elle est affichée. Pose le calque de texte, et remet la page à l'endroit si elle ne l'était pas. */
+export function addReading(doc, page, model, read) {
+  const { it, geom } = model, edit = new PageEdit(doc, page, it), c = it.root, V = place(read, geom.w, geom.h), solid = model.units.filter((u) => !u.invisible).map((u) => bboxOf(u.quad));
+  for (const mk of it.layers) edit.patch(mk.ctx, mk.start, mk.close, ''); // nouvelle lecture : l'ancienne disparaît
+  // Un texte déjà écrit pour de vrai sur la page n'est pas doublé
+  const lines = read.lines.map((l) => ({ ...l, w: l.w.filter((o) => { const [x, y] = apply(V, (o[1] + o[2]) / 2, (l.y[0] + l.y[1]) / 2 - 0.3 * l.s); return !solid.some((b) => x > b[0] - 1 && x < b[2] + 1 && y > b[1] - 1 && y < b[3] + 1); }) })).filter((l) => l.w.length);
+  if (!lines.length && !read.turn && !it.layers.length) return null;
+  const fonts = doc.readFonts || (doc.readFonts = new Map()), names = new Map(); for (const f of facesOf(lines)) { if (!fonts.has(f)) fonts.set(f, doc.ctx.register(doc.ctx.obj(fontOf(f)))); names.set(f, edit.name(c, 'Font', fonts.get(f), TAG)); }
+  const ops = layer(lines, mul(V, geom.fromView), (f) => names.get(f)); if (ops) edit.tail(c, ops + '\n'); const out = edit.finish();
+  if (read.turn) { const r = get(doc.ctx, out, 'Rotate'), v = r instanceof PDFNumber ? r.asNumber() : 0; out.set(N('Rotate'), PDFNumber.of((((v + 90 * read.turn) % 360) + 360) % 360)); }
+  return { page: out };
 }
 
 export const geometry = pageGeometry;

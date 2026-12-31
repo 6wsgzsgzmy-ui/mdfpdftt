@@ -1,11 +1,13 @@
 // Écran de modification : sélection au doigt, saisie du texte, images, caches, pages.
 import { askText, btn, h, hideToast, icon, pickFiles, sheet, toast } from './dom.js';
-import { call } from './engine.js';
+import { aside, call } from './engine.js';
 import { Viewer } from './viewer.js';
 import { FAMILIES } from '../engine/data/faces.js';
 import { cleanName, explain, readImage, shareSheet, thumbUrl, withPassword } from './files.js';
 import { drawn } from './library.js';
 import { pagesSheet } from './pages.js';
+import { HAND, copyText, readPages, steps, textSheet } from './reading.js';
+import { fold } from './search.js';
 import * as store from './store.js';
 
 const COLORS = [['#000000', 'Noir'], ['#5b6670', 'Gris'], ['#0b4f8a', 'Bleu'], ['#c8102e', 'Rouge'], ['#1f7a3d', 'Vert'], ['#ffffff', 'Blanc']];
@@ -20,8 +22,9 @@ function inside(q, x, y, m) { // point dans un quadrilatère élargi de m
 const area = (q) => Math.hypot(q[1][0] - q[0][0], q[1][1] - q[0][1]) * Math.hypot(q[3][0] - q[0][0], q[3][1] - q[0][1]);
 
 export class Editor {
-  constructor(root, id, { password = '', home }) {
-    this.root = root; this.id = id; this.password = password; this.home = home;
+  /** `goal` : { page, words } trouvé par une recherche, à montrer à l'ouverture. */
+  constructor(root, id, { password = '', goal = null, home }) {
+    this.root = root; this.id = id; this.goal = goal; this.password = password; this.home = home;
     this.models = new Map(); this.sel = null; this.mode = null; this.typer = null; this.undoN = 0; this.redoN = 0; this.dirty = false; this.dead = false; this.queue = Promise.resolve();
   }
 
@@ -34,7 +37,7 @@ export class Editor {
     this.password = o.password || this.password; this.locked = o.r.locked; this.plain = o.r.unlocked; this.pages = o.r.pages;
     this.viewer = new Viewer(this.table, { onTap: (p, e) => this.tap(p, e), onSettle: (keys) => this.settled(keys), onPage: (k, n) => this.counter(k, n), onView: () => { if (this.typer) this.preview(); } });
     this.viewer.setPages(this.pages); this.counter(0, this.pages.length); this.tools();
-    if (this.locked) this.lockBanner();
+    if (this.locked) this.lockBanner(); if (this.goal) this.seek(this.goal);
     this.onHide = () => { if (document.visibilityState === 'hidden') this.flush(); };
     document.addEventListener('visibilitychange', this.onHide);
     this.onKey = (e) => this.key(e); document.addEventListener('keydown', this.onKey);
@@ -75,7 +78,7 @@ export class Editor {
     this.foot.hidden = false;
     if (this.mode) list = [t('Annuler', 'close', () => this.setMode(null))];
     else if (!s) list = [t('Texte', 'text', () => this.setMode('text')), t('Image', 'image', () => this.addImage()), t('Masquer', 'cover', () => this.setMode('cover')), t('Pages', 'pages', () => this.openPages())];
-    else if (s.kind === 'text') list = [t('Modifier', 'edit', () => this.openTyper('text'), 'pri'), t('Style', 'style', () => this.openTyper('style')), s.item.blockQuad ? t(s.scope ? 'Une ligne' : 'Le bloc', 'frame', () => this.widen()) : null, t('Supprimer', 'trash', () => this.remove(), 'del')];
+    else if (s.kind === 'text') list = [t('Modifier', 'edit', () => this.openTyper('text'), 'pri'), t('Copier', 'copy', () => this.copy()), t('Style', 'style', () => this.openTyper('style')), s.item.blockQuad ? t(s.scope ? 'Une ligne' : 'Le bloc', 'frame', () => this.widen()) : null, t('Supprimer', 'trash', () => this.remove(), 'del')];
     else if (s.kind === 'image') list = [t('Remplacer', 'swap', () => this.replaceImage(), 'pri'), s.swap ? t(s.swap.fill ? 'Image entière' : 'Remplir', 'frame', () => this.toggleFill()) : t('Pivoter', 'rotate', () => this.rotateImage()), t('Supprimer', 'trash', () => this.remove(), 'del')];
     else if (s.kind === 'annot') list = [s.item.sub === 'FreeText' ? t('Modifier', 'edit', () => this.openTyper('text'), 'pri') : null, t('Supprimer', 'trash', () => this.remove(), 'del')];
     else list = [t('Couleur', 'edit', () => this.coverColor(), 'pri'), t('Supprimer', 'trash', () => this.remove(), 'del')];
@@ -125,17 +128,46 @@ export class Editor {
       const m = await this.model(key).catch((e) => { if (!this.warned) { this.warned = true; toast(explain(e)); } return null; });
       if (!m || this.dead || this.flashed) return;
       this.flashed = true; this.flash(key, m);
-      if (m.scan) this.say('Page numérisée : utilisez « Masquer », puis « Texte » pour la corriger.', 'Compris', () => this.say(null));
+      if (m.unread && !this.info.read) this.say('Page numérisée\u00a0: son texte n\u2019est pas encore reconnu.', 'Reconnaître', () => this.readAll());
+      else if (m.scan && !m.units.length) this.say('Cette page est une image\u00a0: utilisez « Masquer », puis « Texte » pour la corriger.', 'Compris', () => this.say(null));
       else if (await call('signed').catch(() => false)) this.say('Ce PDF est signé : le modifier rendra la signature invalide.', 'Compris', () => this.say(null));
     }, 160);
   }
 
+  // --- texte reconnu
+  /** Reconnaît le texte de toutes les pages numérisées, à partir de celle qu'on regarde. */
+  async readAll() {
+    if (this.reading || this.guard()) return; this.reading = true; hideToast(); this.select(null); let stop = false;
+    const show = (i, n) => { if (!stop) this.say(steps(i, n), 'Arrêter', () => { stop = true; this.say('Arrêt après cette page…'); }); }; show(0, 1);
+    try {
+      await this.queue; const k = this.viewer.current || 0, order = [...this.pages.slice(k), ...this.pages.slice(0, k)];
+      const r = await readPages(call, order, { say: show, stopped: () => stop || this.dead, gone: () => this.dead, done: (a, key) => { if (this.dead) return; this.sync(a); this.touch(); const p = this.viewer.pages[this.viewer.current || 0]; if (p && p.id === key) this.model(key).then((m) => m && !this.dead && this.flash(key, m)).catch(() => {}); } });
+      if (this.dead) return; if (r.left) this.say(r.left > 1 ? `Il reste ${r.left} pages à lire.` : 'Il reste une page à lire.', 'Reprendre', () => this.readAll()); else this.say(null); if (!stop) { this.info.read = true; store.patch([this.id], (d) => { d.read = true; }).catch(() => {}); }
+      if (r.found) toast(`Texte reconnu${r.found > 1 ? ` sur ${r.found} pages` : ''}. Touchez-le pour le corriger ou le copier.`, { ms: 6500 }); else if (!stop) toast(r.asked ? 'Aucun texte lisible sur ces pages. ' + HAND : 'Le texte de ce document est déjà là\u00a0: touchez-le.', { ms: 6500 });
+    } catch (e) { if (this.dead) return; console.error(e); this.say(null); toast(explain(e)); } finally { this.reading = false; }
+  }
+  /** Copie le texte sélectionné, ou tout son bloc. */
+  copy() { const s = this.sel; if (s && s.kind === 'text') copyText(s.scope === 'block' ? call('blockText', { key: s.key, unit: s.id }) : s.item.text); }
+  /** Texte de tout le document, à lire, copier ou partager. */
+  words() {
+    return textSheet(this.info.name, this.pages.length, async (put, say, stopped) => {
+      if (this.locked) { (await aside('texts', { bytes: new Uint8Array(await store.bytes(this.id)), password: this.password })).forEach((t, i) => put(i, t.text)); return; }
+      await this.queue; const r = await readPages(call, this.pages.slice(), { say: (i, n) => say(steps(i, n)), stopped, gone: () => this.dead, done: (a) => { this.sync(a); this.touch(); } }); if (stopped()) return; if (r.asked) this.info.read = true; say(''); this.say(null);
+      for (const [i, p] of this.pages.entries()) { if (stopped()) return; put(i, await call('words', { key: p.id })); }
+    }, this.viewer.current || 0);
+  }
+  /** Va à la page où une recherche a trouvé les mots, et les éclaire. */
+  async seek({ page, words }) {
+    const p = this.viewer.pages[page]; if (!p) return; this.flashed = true; p.el.scrollIntoView({ block: 'start' }); if (this.locked) return; const m = await this.model(p.id).catch(() => null); if (!m || this.dead) return;
+    const n = (u) => { const t = fold(u.text).flat; return words.filter((w) => t.includes(w)).length; }, most = Math.max(0, ...m.units.map(n)); if (!most) return; const hits = m.units.filter((u) => n(u) === most); this.viewer.reveal(p.id, box(hits[0].quad), { top: 0.3 }); this.flash(p.id, { units: hits, images: [], annots: [] }, 'long');
+  }
+
   /** À l'ouverture, les textes modifiables s'éclairent brièvement au crayon bleu. */
-  flash(key, m) {
+  flash(key, m, cls = '') {
     const p = this.viewer.get(key); if (!p) return;
-    const g = h('div', { class: 'flash', 'aria-hidden': 'true' });
+    const g = h('div', { class: 'flash ' + cls, 'aria-hidden': 'true' });
     for (const u of [...m.units, ...m.images.filter((i) => !i.background), ...m.annots].slice(0, 400)) g.append(this.place(h('i', {}), u.kind === 'image' ? rectQuad(u.box) : u.quad, p));
-    p.over.append(g); setTimeout(() => g.remove(), 1500);
+    p.over.append(g); setTimeout(() => g.remove(), cls ? 3600 : 1500);
   }
 
   place(el, q, p, pad = 0) {
@@ -167,7 +199,7 @@ export class Editor {
     let it = an || hits(m.covers, 2 / p.css)[0] || hits(m.units, 1 / p.css)[0] || hits(m.images.filter((i) => !i.background), 0)[0] || hits(m.units, tol)[0];
     if (!it) {
       const bg = m.images.find((i) => i.background && inside(i.quad, pt.x, pt.y, 0));
-      if (bg && m.scan) { if (s) this.select(null); else toast('Cette page est une image : masquez la zone, puis écrivez par-dessus.', { action: 'Masquer', run: () => this.setMode('cover') }); return; }
+      if (bg && m.scan) { if (s) this.select(null); else if (m.unread && !this.reading) toast('Cette page est une image.', { action: 'Reconnaître le texte', run: () => this.readAll() }); else if (!this.reading) toast('Pas de texte reconnu ici\u00a0: masquez la zone, puis écrivez par-dessus.', { action: 'Masquer', run: () => this.setMode('cover') }); return; }
       if (bg && !s) it = bg;
     }
     this.select(it ? { key: pt.key, kind: it.kind, id: it.id, line: it.kind === 'text' ? this.lineAt(it, pt) : 0 } : null);
@@ -306,10 +338,10 @@ export class Editor {
   }
   newText(pt) {
     const m = this.known(pt.key); let near = null, bd = 1e9;
-    if (m) for (const u of m.units) { if (u.scan) continue; const b = box(u.quad), d = Math.hypot(Math.max(b[0] - pt.x, 0, pt.x - b[2]), Math.max(b[1] - pt.y, 0, pt.y - b[3])); if (d < bd) { bd = d; near = u; } }
+    if (m) for (const u of m.units) { const b = box(u.quad), d = Math.hypot(Math.max(b[0] - pt.x, 0, pt.x - b[2]), Math.max(b[1] - pt.y, 0, pt.y - b[3])); if (d < bd) { bd = d; near = u; } }
     const size = near ? Math.min(36, Math.max(6, near.size)) : 12;
     const light = near && /^#[c-f].[c-f].[c-f]./i.test(near.color);
-    const o = { text: '', size, color: near && !light ? near.color : '#000000', face: near ? near.key : 'arimo', bold: false, italic: false, align: 'left' };
+    const o = { text: '', size, color: near && !light && !near.scan ? near.color : '#000000', face: near ? near.key : 'arimo', bold: false, italic: false, align: 'left' };
     this.startTyper({ key: pt.key, unit: null, at: { x: pt.x, y: Math.max(0, pt.y - size * 0.6) }, view: 'text', orig: o });
   }
 
@@ -321,7 +353,7 @@ export class Editor {
     t.note = h('p', { class: 'note', role: 'status' });
     t.row = h('div', { class: 'styles' });
     t.scope = h('div', { class: 'seg', role: 'group', 'aria-label': 'Portée', hidden: true });
-    if (u && t.view === 'text' && (u.lines.length > 1 || u.block > 1) && !u.scan) {
+    if (u && t.view === 'text' && (u.lines.length > 1 || u.block > 1)) {
       const opts = u.lines.length > 1 ? [['unit', 'Paragraphe'], ['line', 'Ligne']] : [['unit', 'Ligne'], ['block', 'Bloc']];
       t.scope.hidden = false;
       t.scope.append(...opts.map(([k, l]) => h('button', { type: 'button', 'data-k': k, 'aria-pressed': String(k === 'unit'), on: { click: () => this.setScope(k) } }, l)));
@@ -510,7 +542,7 @@ export class Editor {
   async share() {
     if (this.typer) this.endTyper(true);
     await this.queue; this.select(null);
-    await shareSheet(this.info.name, { pdf: async () => { await this.flush(); return new Uint8Array(await store.bytes(this.id)); }, jpeg: (step) => drawn(this.pages, step) }, { pages: this.pages.length, onName: (n) => this.setName(n), note: () => (this.info.plain ? 'L\u2019original était protégé par un mot de passe. Ce PDF modifié ne l\u2019est plus.' : '') });
+    await shareSheet(this.info.name, { pdf: async () => { await this.flush(); return new Uint8Array(await store.bytes(this.id)); }, jpeg: (step) => drawn(this.pages, step) }, { pages: this.pages.length, text: () => this.words(), onName: (n) => this.setName(n), note: () => (this.info.plain ? 'L\u2019original était protégé par un mot de passe. Ce PDF modifié ne l\u2019est plus.' : '') });
   }
 
   // --- enregistrement automatique

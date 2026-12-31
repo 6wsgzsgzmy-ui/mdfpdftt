@@ -15,7 +15,7 @@ const api = {
   open: (a) => session.open(a.bytes, a.password),
   close: () => session.close(),
   render: (a) => img(session.render(a.key, a.scale, a.rect)),
-  model: (a) => session.model(a.key), blockText: (a) => session.blockText(a.key, a.unit),
+  model: (a) => session.model(a.key), words: (a) => session.words(a.key), texts: (a) => session.texts(a.bytes, a.password), blockText: (a) => session.blockText(a.key, a.unit),
   apply: (a) => session.apply(a.key, a.op, a.label),
   preview: async (a) => { const r = await session.preview(a.key, a.op, a.scale, a.rect); return { ...r, image: img(r.image) }; },
   undo: () => session.undo(), redo: () => session.redo(), state: () => session.state(),

@@ -134,10 +134,14 @@ test('liste à puces : la suite d’une ligne allongée s’aligne sur son texte
   await S.apply(k, { type: 'text', unit: u.id, text: t }); const v = unit(await S.model(k), 'Premier'); assert.equal(v.text, t); assert.equal(v.lines.length, 2); assert.ok(v.lines[1].quad[0][0] > 66 && v.lines[1].quad[0][0] < 69, String(v.lines[1].quad[0][0]));
 });
 
-test('page numérisée : corriger une ligne ne fait pas disparaître les autres', async () => {
-  const { S, k, m } = await make([[60, 500, 'Texte reconnu sur la première ligne du scan,'], [60, 486, 'puis la deuxième ligne avec une erreur,'], [60, 472, 'et enfin la troisième.']], { before: 'q 1 1 0.9 rg 0 0 420 595 re f Q\n', mode: 3 }), u = m.units[0];
-  assert.ok(u.scan); await S.apply(k, { type: 'text', unit: u.id, text: u.text.replace('une erreur', 'un correctif') }); const n = await again(S), v = n.m.units.filter((x) => !x.scan);
-  assert.equal(v.map((x) => x.text).join(' '), u.text.replace('une erreur', 'un correctif'));
+test('page numérisée : seuls les mots corrigés sont recouverts et réécrits', async () => {
+  const lignes = [[60, 500, 'Texte reconnu sur la première ligne du scan,'], [60, 486, 'puis la deuxième ligne avec une erreur,'], [60, 472, 'immédiatement suivie de la troisième.']];
+  const { S, k, m } = await make(lignes, { before: 'q 1 1 0.9 rg 0 0 420 595 re f Q\n', mode: 3 }), u = m.units[0], avant = S.render(k, 2); assert.ok(u.scan);
+  await S.apply(k, { type: 'text', unit: u.id, text: u.text.replace('une erreur', 'un correctif') }); const n = await again(S), v = n.m.units[0], q = u.lines[1].quad;
+  assert.equal(n.m.units.length, 1); assert.equal(v.text, u.text.replace('une erreur', 'un correctif')); assert.ok(v.scan);
+  // Rien ne change au-dessus, au-dessous, ni au début de la ligne corrigée
+  assert.equal(pixels(avant, n.S.render(n.k, 2), [q[0][0] * 2 + 200, q[0][1] * 2 - 4, 840, q[2][1] * 2 + 6]), 0); assert.ok(pixels(avant, n.S.render(n.k, 2)) > 100);
+  const w = n.m.units[0]; await n.S.apply(n.k, { type: 'text', unit: w.id, text: '' }); assert.equal((await n.S.model(n.k)).units.length, 0);
 });
 
 test('correspondance ancien / nouveau texte', () => {

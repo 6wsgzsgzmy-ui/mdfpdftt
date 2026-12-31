@@ -7,6 +7,8 @@ const parts = [
   ['PDFium', 'Affichage des pages.', nm('@embedpdf/pdfium', 'LICENSE.pdfium')],
   ['EmbedPDF (@embedpdf/pdfium)', 'PDFium compilé pour le web.', nm('@embedpdf/pdfium', 'LICENSE')],
   ['pdf-lib, version Cantoo', 'Lecture de la structure des fichiers.', nm('@cantoo/pdf-lib', 'LICENSE.md')],
+  ['Tesseract', 'Reconnaissance du texte, compilée pour le web par le projet tesseract.js-core, avec le modèle français de tessdata_fast.', rd('ocr/LICENSE-tesseract.txt')],
+  ['Bibliothèques d’images de Tesseract', 'Leptonica, libjpeg, libpng, zlib, libtiff, giflib, libwebp et OpenLibm. This software is based in part on the work of the Independent JPEG Group.', rd('ocr/LICENSES-images.txt')],
   ['fflate', 'Compression.', nm('fflate', 'LICENSE')],
   ['tslib', 'Fonctions utilitaires.', nm('tslib', 'LICENSE.txt')],
   ['Polices de texte', 'Sous-ensembles latins des polices suivantes, sous licence SIL Open Font License 1.1. Le sous-ensemble de Lato est renommé « MDF Lumen », son nom étant réservé.', fonts.map((f) => `${f[1]} : ${f[2]}`).join('\n') + '\n\n' + rd('fonts/OFL.txt').replace(/^Copyright.*\n+/, '')],

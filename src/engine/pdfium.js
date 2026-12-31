@@ -68,6 +68,13 @@ export class Pdfium {
     return { data: out, w, h };
   }
 
+  /** Texte brut d'une page ; `bare` : il y a quelque chose à voir (image, tracé), mais pas de texte. */
+  text(doc, i) {
+    const pg = this.page(doc, i), t = pg && this.m.FPDFText_LoadPage(pg); let s = '';
+    if (t) { const n = this.m.FPDFText_CountChars(t); if (n > 0) { const p = this.malloc(2 * n + 2), k = this.m.FPDFText_GetText(t, 0, n, p); s = new TextDecoder('utf-16le').decode(this.x.HEAPU8.slice(p, p + 2 * Math.max(0, k - 1))); this.free(p); } this.m.FPDFText_ClosePage(t); }
+    s = s.replace(/\u0000/g, '').replace(/[\ufffe\u0002\u00ad]\s*/g, '').replace(/\r\n?/g, '\n').trim(); return { text: s, bare: s.replace(/\s/g, '').length < 8 && !!pg && this.m.FPDFPage_CountObjects(pg) > 0 };
+  }
+
   /** Réécrit le document (sans chiffrement) : sert à ouvrir un PDF protégé dont on a le mot de passe, ou à réparer un fichier abîmé. */
   rewrite(doc) {
     this.m.EPDF_RemoveEncryption(doc.d);

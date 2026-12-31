@@ -9,13 +9,14 @@ import { leaveScanner } from './scanner.js';
 import * as store from './store.js';
 
 const root = document.getElementById('app');
-let screen = null, secret = '', joined = { ids: [] }, here = null, prev = null;
+let screen = null, secret = '', goal = null, joined = { ids: [] }, here = null, prev = null;
 
 const go = (hash) => { if (location.hash === hash) route(); else location.hash = hash; };
 /** Retour aux documents : à l'écran d'où l'on vient si c'est lui, sinon directement au bon dossier. */
 const goHome = (folder) => { const to = folder ? '#dossier/' + folder : ''; if (history.state && history.state.in && prev === to) { history.back(); return; } history.replaceState(null, '', to || location.pathname); route(); };
-const openDoc = (id, password = '') => { secret = password; go('#doc/' + id); };
-const openPages = (id) => go('#pages/' + id);
+/** `to` : passage trouvé par une recherche, { page, words }. */
+const openDoc = (id, password = '', to = null) => { secret = password; goal = to; go('#doc/' + id); };
+const openPages = (id, to = null) => { goal = to; go('#pages/' + id); };
 
 let nav = Promise.resolve();
 function route() {
@@ -28,11 +29,11 @@ function route() {
     if (hash) history.replaceState({ in: !!old }, '', hash);
     const m = /^#(doc|pages|dossier)\/(\w+)$/.exec(hash), kind = m && m[1], id = m && m[2];
     try {
-      if (kind === 'doc') { const e = screen = new Editor(root, id, { password: secret, home: () => goHome(e.info && e.info.folder) }); }
-      else if (kind === 'pages') screen = new Review(root, id, { home: goHome, openDoc: (x, k) => (k === 'pdf' ? openDoc(x) : openPages(x)) });
+      if (kind === 'doc') { const e = screen = new Editor(root, id, { password: secret, goal, home: () => goHome(e.info && e.info.folder) }); }
+      else if (kind === 'pages') screen = new Review(root, id, { goal, home: goHome, openDoc: (x, k) => (k === 'pdf' ? openDoc(x) : openPages(x)) });
       else if (hash === '#fusion') { screen = new Merge(root, { ...joined, home: goHome, open: (x) => { history.replaceState({ in: false }, '', '#doc/' + x); route(); } }); joined = { ids: [] }; }
-      else screen = new Home(root, { view: kind === 'dossier' ? { folder: id } : hash === '#corbeille' ? { trash: true } : {}, go: (x) => (x ? go(x) : goHome()), open: openDoc, review: openPages, merge: (ids, folder) => { joined = { ids, folder }; go('#fusion'); }, status });
-      secret = ''; await screen.open(); placeToast();
+      else screen = new Home(root, { view: kind === 'dossier' ? { folder: id } : hash === '#corbeille' ? { trash: true } : {}, go: (x) => (x ? go(x) : goHome()), open: openDoc, review: (x, draft, to) => openPages(x, to), merge: (ids, folder) => { joined = { ids, folder }; go('#fusion'); }, status });
+      secret = ''; goal = null; await screen.open(); placeToast();
     } catch (e) {
       console.error(e);
       if (hash) { toast(e.code === 'absent' ? (kind === 'dossier' ? 'Ce dossier n\u2019existe plus.' : 'Ce document n\u2019est plus dans l\u2019app.') : explain(e), { ms: 7000 }); history.replaceState(null, '', location.pathname); screen = null; setTimeout(route); }

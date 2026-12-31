@@ -53,6 +53,9 @@ async function screen(a) {
   if (!f) f = await flatten({ ...a, turn: 0 }, VIEW); flats.set(key, f); while (flats.size > 3) flats.delete(flats.keys().next().value);
   return turn(f.data.slice(), f.w, f.h, a.turn);
 }
+/** Page à plat en pleine finesse, dans son sens d'origine. Celle qu'on vient de lire attend son rendu, qui suit aussitôt. */
+let full = null; const framing = (a) => JSON.stringify([a.id, a.quad, a.ratio, !!a.bow]);
+async function whole300(a) { const f = full && full.key === framing(a) ? full.f : null; full = null; return f || flatten({ ...a, turn: 0 }, FULL, a.found ? FINE : 0); }
 /** Une image importée telle quelle n'est pas retouchée tant qu'on ne choisit pas un autre rendu. */
 const treat = (a, f) => (a.plain && a.filter === 'photo' ? { part: 1 } : enhance(f.data, f.w, f.h, a.filter));
 /** Vignette de 360 pixels de large, prête à ranger dans la fiche du document. */
@@ -139,15 +142,17 @@ const api = {
   async view(a) { const v = await screen(a); treat(a, v); return wrap(v); },
   /** Page finie, en pleine finesse. `pack` : noir et blanc compact pour le PDF. */
   async final(a) {
-    const f = await flatten(a, FULL, a.found ? FINE : 0); treat(a, f);
+    const p = await whole300(a), f = turn(p.data, p.w, p.h, a.turn); treat(a, f);
     if (a.pack && a.filter === 'nb') return { kind: 'gris4', bytes: (await pack4(f.data, f.w, f.h)).buffer, w: f.w, h: f.h };
     return { kind: 'jpeg', bytes: (await jpeg(f.data, f.w, f.h, a.filter === 'photo' ? 0.88 : 0.82)).buffer, w: f.w, h: f.h };
   },
+  /** Page à plat en pleine finesse, sans retouche : pour la reconnaissance du texte. `keep` : son rendu est pour tout de suite. */
+  async flat(a) { const p = await whole300(a), f = turn(a.keep && !a.turn ? p.data.slice() : p.data, p.w, p.h, a.turn); if (a.keep) full = { key: framing(a), f: p }; return { data: f.data.buffer.byteLength === f.w * f.h * 4 ? f.data.buffer : f.data.slice().buffer, w: f.w, h: f.h }; },
   /** Nouveau repérage automatique sur la photo d'origine. */
   async find(a) { return locate(await source(a), null, a.zoom); },
   ratio(a) { return proportion(a.quad, a.w, a.h, a.zoom); },
-  pdf(a) { return { bytes: makePdf(a.pages.map((p) => ({ ...p, bytes: new Uint8Array(p.bytes) })), a.title).buffer }; },
-  forget() { held = null; flats.clear(); },
+  pdf(a) { return { bytes: makePdf(a.pages.map((p) => ({ ...p, bytes: p.bytes && new Uint8Array(p.bytes) })), a.title).buffer }; },
+  forget() { held = full = null; flats.clear(); },
 };
 
 let chain = Promise.resolve();
@@ -155,7 +160,7 @@ self.onmessage = (e) => {
   const { id, cmd, args } = e.data;
   chain = chain.then(async () => {
     try {
-      const r = await api[cmd](args || {}), tr = []; for (const b of [r && r.bytes, r && r.jpeg, r && r.src, r && r.view && r.view.jpeg]) if (b instanceof ArrayBuffer) tr.push(b);
+      const r = await api[cmd](args || {}), tr = []; for (const b of [r && r.data, r && r.bytes, r && r.jpeg, r && r.src, r && r.view && r.view.jpeg]) if (b instanceof ArrayBuffer) tr.push(b);
       self.postMessage({ id, r }, tr);
     } catch (err) { self.postMessage({ id, e: { code: err.code || 'erreur', message: String(err && err.message), stack: String(err && err.stack).slice(0, 600) } }); }
   });

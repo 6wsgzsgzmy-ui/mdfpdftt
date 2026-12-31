@@ -2,7 +2,7 @@
 // Aucune dépendance à l'interface : ce module tourne dans un Web Worker (et dans les tests).
 import { EditableDoc } from './doc.js';
 import { matchFamily } from './appfonts.js';
-import { hexOf } from './color.js';
+import { hexOf, rgbOf } from './color.js';
 import * as E from './edit.js';
 import * as A from './annots.js';
 import { joinLines, unitQuad } from './layout.js';
@@ -96,11 +96,31 @@ export class Session {
     }).filter((im) => im.box[2] - im.box[0] > 1.5 && im.box[3] - im.box[1] > 1.5);
     const covers = m.it.covers.map((c, id) => ({ id, kind: 'cover', quad: boxQuad(E.bbox(c.quad.map(V))) }));
     const annots = A.listAnnots(doc, doc.pages[i].dict, g);
-    return { key, w: g.w, h: g.h, units, images, covers, annots, scan: images.some((x) => x.background) && !units.some((u) => !u.scan) };
+    // Page numérisée dont le texte reste à reconnaître : rien d'écrit, ou très peu à côté d'une grande image
+    const letters = units.reduce((n, u) => n + u.text.length, 0), seen = images.reduce((s, x) => s + Math.max(0, Math.min(g.w, x.box[2]) - Math.max(0, x.box[0])) * Math.max(0, Math.min(g.h, x.box[3]) - Math.max(0, x.box[1])), 0) / area;
+    const unread = !units.some((u) => u.scan) && (letters < 8 ? images.length > 0 || m.it.paths.length > 30 : seen > 0.5 && letters < 200);
+    return { key, w: g.w, h: g.h, units, images, covers, annots, unread, scan: images.some((x) => x.background) && !units.some((u) => !u.scan) };
   }
 
   /** Texte de tout le bloc auquel appartient une ligne (retours compris). */
   async blockText(key, unit) { const m = (await this.edit()).model(this.at(key)); return joinLines(m.units[unit].block.lines); }
+
+  /** Texte d'une page dans l'ordre de lecture : une ligne par rangée (colonnes séparées par une tabulation), une ligne vide entre les blocs. */
+  async words(key) {
+    const m = (await this.edit()).model(this.at(key)), first = (u) => { for (const l of u.lines) for (const c of l.chars) if (c.g) return c.g; return null; };
+    const list = m.units.filter((u) => u.text.trim()).map((u) => { const g = first(u); return { u, id: g ? g.show.id : 0, i: g ? g.i : 0, a: u.lines[0], z: u.lines[u.lines.length - 1] }; }).sort((a, b) => a.id - b.id || a.i - b.i);
+    let out = '', p = null, from = 0, to = 0; // étendue de la rangée précédente
+    for (const { u, a, z } of list) {
+      const em = p && Math.max(a.em, p.z.em), row = p && a.key === p.z.key && Math.abs(a.t - p.z.t) < 0.45 * em && a.s0 > p.z.s0, gap = p ? p.z.t - a.t : 0;
+      if (row) out += a.s0 - p.z.s1 < 0.6 * a.em ? ' ' : '\t'; else if (p) out += u.block === p.u.block || (a.key === p.z.key && gap > 0 && gap < 1.55 * em && a.s0 < to && a.s1 > from) ? '\n' : '\n\n';
+      out += u.text; from = row ? Math.min(from, z.s0) : z.s0; to = row ? Math.max(to, z.s1) : z.s1; p = { u, z };
+    }
+    return out;
+  }
+  /** Texte brut de chaque page d'un fichier, sans l'ouvrir dans l'éditeur : pour la recherche. `bare` : la page montre quelque chose mais n'a pas de texte. */
+  texts(bytes, password = '') {
+    const o = this.P.open(bytes, password); try { return Array.from({ length: o.pages }, (_, i) => this.P.text(o, i)); } finally { this.P.close(o); }
+  }
 
   // --- modifications
   async compute(key, op) {
@@ -112,7 +132,7 @@ export class Session {
         const lines = op.scope === 'line' ? [u.lines[op.line || 0]] : op.scope === 'block' ? u.block.lines : u.lines;
         const o = { ...op, autoAlign: u.align, em0: u.style.em };
         if (op.dx || op.dy) { o.dx = g.fromView[0] * (op.dx || 0) + g.fromView[2] * (op.dy || 0); o.dy = g.fromView[1] * (op.dx || 0) + g.fromView[3] * (op.dy || 0); }
-        if (u.invisible) o.scan = this.sample(key, E.unitBox(lines, g));
+        if (u.invisible) { const b = E.unitBox(lines, g), t = this.sample(key, b, false, 0.9); o.scan = { ...t, face: matchFamily(u.style.font), paper: this.paper(key, b, t) }; }
         return E.editText(doc, page, m, lines, o);
       }
       case 'addText': return E.addText(doc, page, m, op);
@@ -129,6 +149,7 @@ export class Session {
       }
       case 'check': return { page: page.clone(), objs: A.toggleCheck(doc, page, op.annot) };
       case 'field': { const r = await A.fillField(doc, page, op.annot, op.text); return { page: page.clone(), objs: r.objs, report: { missing: r.missing } }; }
+      case 'read': return E.addReading(doc, page, m, op.read);
       case 'removeCover': return E.changeCover(doc, page, m, m.it.covers[op.cover], null);
       default: throw fail('operation');
     }
@@ -213,8 +234,23 @@ export class Session {
   async save() { if (!this.doc) return this.bytes; return this.doc.save(); }
   async signed() { return (await this.edit()).signed(); }
 
-  /** Couleurs du fond et de l'encre dans une zone affichée. `ring` : fond pris autour de la zone. */
-  sample(key, b, ring = false) {
+  /** Couleur du papier le long d'une bande de texte, dans la zone affichée `b` : rend une fonction (coins de la bande, nombre de morceaux) -> couleurs, une seule si le papier est uni. */
+  paper(key, b, { bg, fg }) {
+    const g = this.geom(this.doc.pages[this.at(key)]), s = Math.min(2, 1400 / Math.max(g.w, g.h)), W = Math.round(g.w * s), H = Math.round(g.h * s), pad = 8 * s, back = rgbOf(bg).map((v) => v * 255), far = 0.4 * rgbOf(fg).reduce((t, v, c) => t + Math.abs(v * 255 - back[c]), 0), mid = (a) => a.sort((x, y) => x - y)[a.length >> 1];
+    const x0 = Math.max(0, Math.floor(b[0] * s - pad)), y0 = Math.max(0, Math.floor(b[1] * s - pad)), w = Math.min(W, Math.ceil(b[2] * s + pad)) - x0, h = Math.min(H, Math.ceil(b[3] * s + pad)) - y0; let im = null;
+    return (pts, n) => {
+      if (w < 2 || h < 2) return [bg]; im = im || this.render(key, s, [x0, y0, w, h]); const [p, q, , r] = pts.map(([x, y]) => { const v = apply(g.toView, x, y); return [v[0] * s - x0, v[1] * s - y0]; }), tones = [];
+      for (let k = 0; k < n; k++) {
+        const px = []; for (let i = 0; i < 14; i++) for (let j = 0; j < 12; j++) { const e = (k + (i + 0.5) / 14) / n, f = (j + 0.5) / 12, x = Math.round(p[0] + (q[0] - p[0]) * e + (r[0] - p[0]) * f), y = Math.round(p[1] + (q[1] - p[1]) * e + (r[1] - p[1]) * f); if (x < 0 || y < 0 || x >= w || y >= h) continue; const o = (y * w + x) * 4; px.push([Math.abs(im.data[o] - back[0]) + Math.abs(im.data[o + 1] - back[1]) + Math.abs(im.data[o + 2] - back[2]), im.data[o], im.data[o + 1], im.data[o + 2]]); }
+        if (!px.length) { tones.push(tones[k - 1] || back); continue; } px.sort((a, c) => a[0] - c[0]); const clear = px.filter((v) => v[0] < far), near = clear.length > 0.3 * px.length ? clear : px.slice(0, Math.ceil(px.length / 2)); tones.push([1, 2, 3].map((c) => mid(near.map((v) => v[c])))); // le papier, sans l'encre
+      }
+      const soft = tones.map((t, k) => t.map((v, c) => ((tones[k - 1] || t)[c] + 2 * v + (tones[k + 1] || t)[c]) / 4)), flat = [0, 1, 2].every((c) => Math.max(...soft.map((t) => t[c])) - Math.min(...soft.map((t) => t[c])) < 3);
+      return flat ? [bg] : soft.map((t) => hexOf(t.map((v) => v / 255)));
+    };
+  }
+
+  /** Couleurs du fond et de l'encre dans une zone affichée. `ring` : fond pris autour de la zone ; `deep` : part de l'écart au fond à partir de laquelle un point compte comme de l'encre. */
+  sample(key, b, ring = false, deep = 0.72) {
     const i = this.at(key), g = this.geom(this.doc.pages[i]), s = Math.min(3, 1400 / Math.max(g.w, g.h)), pad = ring ? 5 : 1;
     const W = Math.round(g.w * s), H = Math.round(g.h * s);
     const x0 = Math.max(0, Math.floor((b[0] - pad) * s)), y0 = Math.max(0, Math.floor((b[1] - pad) * s)), x1 = Math.min(W, Math.ceil((b[2] + pad) * s)), y1 = Math.min(H, Math.ceil((b[3] + pad) * s));
@@ -229,7 +265,7 @@ export class Session {
     const B = [bg[1] / bg[0], bg[2] / bg[0], bg[3] / bg[0]];
     let mx = 0; for (let k = 0; k < d.length; k += 4) mx = Math.max(mx, Math.abs(d[k] - B[0]) + Math.abs(d[k + 1] - B[1]) + Math.abs(d[k + 2] - B[2]));
     let n = 0; const F = [0, 0, 0];
-    for (let k = 0; k < d.length; k += 4) if (Math.abs(d[k] - B[0]) + Math.abs(d[k + 1] - B[1]) + Math.abs(d[k + 2] - B[2]) > 0.72 * mx) { n++; F[0] += d[k]; F[1] += d[k + 1]; F[2] += d[k + 2]; }
+    for (let k = 0; k < d.length; k += 4) if (Math.abs(d[k] - B[0]) + Math.abs(d[k + 1] - B[1]) + Math.abs(d[k + 2] - B[2]) > deep * mx) { n++; F[0] += d[k]; F[1] += d[k + 1]; F[2] += d[k + 2]; }
     const hx = (c) => hexOf(c.map((v) => v / 255));
     return { bg: hx(B), fg: mx > 90 && n ? hx(F.map((v) => v / n)) : '#000000' };
   }

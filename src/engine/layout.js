@@ -2,6 +2,7 @@
 // Un PDF ne contient ni mots ni paragraphes : seulement des glyphes posés à des coordonnées.
 import { Dict } from './lexer.js';
 import { apply } from './obj.js';
+import { LEAN } from '../ocr/layer.js';
 
 const med = (a) => { if (!a.length) return 0; const s = a.slice().sort((x, y) => x - y); return s[s.length >> 1]; };
 const BULLET = /^(?:[\u2022\u2023\u25aa\u25ab\u25a0\u25a1\u25cf\u25cb\u25e6\u2043\u2219\u00b7\uf0b7\u2013\u2014*-]\s|\(?[0-9]{1,3}[.)]\s|\[[0-9]{1,3}\]\s|\(?[a-zA-Z][.)]\s)/;
@@ -208,7 +209,7 @@ function firstWordWidth(L) {
 
 /** Construit lignes, blocs et unités modifiables. */
 export function buildLayout(it, geom) {
-  const runs = makeRuns(it.shows);
+  const runs = makeRuns(it.shows), slack = it.layers.length ? 2 * LEAN + 0.05 : 0.18; // une ligne photographiée penche un peu
   const buckets = new Map();
   for (const r of runs) { const k = r.key; if (!buckets.has(k)) buckets.set(k, []); buckets.get(k).push(r); }
   let all = [];
@@ -229,9 +230,9 @@ export function buildLayout(it, geom) {
     bucket.sort((a, b) => b.t - a.t);
     let rows = [], cur = null;
     for (const r of bucket) {
-      if (cur && Math.abs(cur.t - r.t) <= 0.18 * Math.min(cur.em, r.em)) { cur.runs.push(r); continue; }
+      if (cur && Math.abs(cur.t - r.t) <= slack * Math.min(cur.em, r.em)) { cur.runs.push(r); continue; }
       cur = null;
-      for (let i = rows.length - 1; i >= 0 && i > rows.length - 6; i--) if (Math.abs(rows[i].t - r.t) <= 0.18 * Math.min(rows[i].em, r.em)) { cur = rows[i]; break; }
+      for (let i = rows.length - 1; i >= 0 && i > rows.length - 6; i--) if (Math.abs(rows[i].t - r.t) <= slack * Math.min(rows[i].em, r.em)) { cur = rows[i]; break; }
       if (cur) cur.runs.push(r); else { cur = { t: r.t, em: r.em, runs: [r] }; rows.push(cur); }
     }
     let lines = [];
@@ -372,7 +373,7 @@ export function buildLayout(it, geom) {
       if (!l.soft && !l.one) cur = null;
     }
   }
-  for (const u of units) describe(u, all, geom, units);
+  for (const u of units) describe(u, all, geom, it.layers.length > 0);
   units.forEach((u, i) => { u.id = i; });
   return { units, lines: all, blocks };
 }
@@ -431,7 +432,7 @@ export function unitQuad(lines, geom) {
   return [P(s0, top), P(s1, top), P(s1, bot), P(s0, bot)];
 }
 
-function describe(u, all, geom) {
+function describe(u, all, geom, own) {
   const L = u.lines;
   const { g, mixed } = dominant(L);
   const sh = g.show;
@@ -441,5 +442,6 @@ function describe(u, all, geom) {
   u.quad = unitQuad(L, geom);
   u.rtl = RTL.test(u.text);
   u.unknown = (u.text.match(/\ufffd/g) || []).length;
-  u.invisible = sh.Tr === 3 || sh.Tr === 7;
+  let n = 0, hid = 0; for (const l of L) for (const c of l.chars) if (c.g && c.ch !== ' ') { n++; if (c.g.show.Tr === 3 || c.g.show.Tr === 7) hid++; }
+  u.invisible = hid > 0 && (own || 2 * hid > n); // calque de texte d'une page numérisée, où des mots corrigés peuvent déjà être écrits pour de vrai
 }

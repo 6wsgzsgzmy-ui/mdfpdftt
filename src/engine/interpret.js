@@ -50,7 +50,7 @@ export class Interpreter {
     this.ctx = ctx;
     this.fonts = fontCache || new Map();
     this.hidden = hidden || new Set();
-    this.shows = []; this.images = []; this.covers = []; this.thin = []; this.paths = []; this.dots = []; this.ctxs = [];
+    this.shows = []; this.images = []; this.covers = []; this.layers = []; this.thin = []; this.paths = []; this.dots = []; this.ctxs = [];
     this.budget = 3_000_000;
   }
 
@@ -269,7 +269,7 @@ export class Interpreter {
           if (mk) {
             if (mk.hide) hide--;
             mk.close = end; mk.closeStart = start;
-            if (mk.tag === 'MDFcover' && mk.quad) this.covers.push(mk);
+            if (mk.tag === 'MDFcover' && mk.quad) this.covers.push(mk); else if (mk.tag === 'MDFlu') this.layers.push(mk); // texte lu par l'app sur une page numérisée
           }
           break;
         }

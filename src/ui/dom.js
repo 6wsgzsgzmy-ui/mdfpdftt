@@ -25,7 +25,8 @@ const P = {
   frame: 'M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5', minus: 'M5 12h14', down: 'M6 9.5l6 6 6-6',
   scan: 'M4 8.5V5.5A1.5 1.5 0 015.5 4h3M15.5 4h3A1.5 1.5 0 0120 5.5v3M20 15.5v3a1.5 1.5 0 01-1.5 1.5h-3M8.5 20h-3A1.5 1.5 0 014 18.5v-3M3.5 12h17',
   crop: 'M7 3v14h14M3 7h14v14', flash: 'M13 3L5.5 13.5H11L10 21l8-11h-5.5z', search: 'M10.5 4a6.5 6.5 0 100 13 6.5 6.5 0 000-13zM15.3 15.3L20.5 20.5', list: 'M9 6h11.5M9 12h11.5M9 18h11.5M4 6h.01M4 12h.01M4 18h.01', grid: 'M4 4h6.5v6.5H4zM13.5 4H20v6.5h-6.5zM4 13.5h6.5V20H4zM13.5 13.5H20V20h-6.5z',
-  sort: 'M7.5 5v14M4 15.5L7.5 19l3.5-3.5M16.5 19V5M13 8.5L16.5 5 20 8.5', restore: 'M4.5 4.5v5h5M5 9.2A7.6 7.6 0 1112 19.6', newfolder: 'M3.5 6.5h6l2 2.5h9v10h-17zM12 11.3v5.4M9.3 14h5.4', move: 'M3.5 6.5h6l2 2.5h9v10h-17zM8.5 14h6.5M12.6 11.5L15.2 14l-2.6 2.5', wand: 'M4.5 19.5L14 10M16.5 3.5v4M14.5 5.5h4M19.5 10.5v3M18 12h3M9 4v3M7.5 5.5h3',
+  sort: 'M7.5 5v14M4 15.5L7.5 19l3.5-3.5M16.5 19V5M13 8.5L16.5 5 20 8.5', restore: 'M4.5 4.5v5h5M5 9.2A7.6 7.6 0 1112 19.6', newfolder: 'M3.5 6.5h6l2 2.5h9v10h-17zM12 11.3v5.4M9.3 14h5.4', move: 'M3.5 6.5h6l2 2.5h9v10h-17zM8.5 14h6.5M12.6 11.5L15.2 14l-2.6 2.5', letters: 'M6 3.5h8.5L19 8v12.5H6zM14 3.8V8.3h4.7M9 12h7M9 15h7M9 18h4', copy: 'M9 8.5h10.5v12H9zM15 8.5v-5H4.5v12H9', tofiles: 'M3.5 6.5h6l2 2.5h9v10h-17zM12 11.2v5.4M9.5 14.2L12 16.7l2.5-2.5',
+  wand: 'M4.5 19.5L14 10M16.5 3.5v4M14.5 5.5h4M19.5 10.5v3M18 12h3M9 4v3M7.5 5.5h3',
 };
 export const icon = (n, size = 24) => h('svg', { viewBox: '0 0 24 24', width: size, height: size, 'aria-hidden': 'true', class: 'ic' + (n === 'more' ? ' dots' : '') }, h('path', { d: P[n] }));
 export const btn = (label, o = {}) => h('button', { type: 'button', class: o.class || 'btn', 'aria-label': o.aria, title: o.aria, disabled: o.disabled, on: { click: o.click } }, o.icon && icon(o.icon, o.size), label && h('span', {}, label));

@@ -3,7 +3,9 @@ import { askText, btn, confirmSheet, h, icon, segment, sheet, toast } from './do
 import { cropPage } from './crop.js';
 import { scan } from './engine.js';
 import { cleanName, explain, shareSheet } from './files.js';
-import { imagesToPdf, isImages, pickFolder, settle, shotArgs } from './library.js';
+import { imagesToPdf, isImages, knownText, pickFolder, readShot, settle, shotArgs } from './library.js';
+import { fromReadings, steps, textSheet } from './reading.js';
+import { canCopy, copyOut } from './backup.js';
 import { pref, scanPages } from './scanner.js';
 import { sortable } from './sortable.js';
 import * as store from './store.js';
@@ -13,11 +15,11 @@ const sig = (s) => JSON.stringify([s.quad, s.ratio, s.turn, s.filter, !!s.bow]);
 
 export class Review {
   /** `into` : relecture ouverte par-dessus un PDF ; `into(octets)` reçoit les pages au lieu d'un enregistrement. */
-  constructor(root, id, { home, openDoc, into = null }) { this.root = root; this.id = id; this.home = home; this.openDoc = openDoc; this.into = into; this.k = 0; this.views = new Map(); this.unread = new Set(); }
+  constructor(root, id, { home, openDoc, into = null, goal = null }) { this.root = root; this.id = id; this.k0 = goal ? goal.page : 0; this.home = home; this.openDoc = openDoc; this.into = into; this.k = 0; this.views = new Map(); this.unread = new Set(); }
 
   async open() {
     const d = await store.info(this.id); if (!d || !isImages(d) || d.deleted) throw Object.assign(new Error('absent'), { code: 'absent' });
-    this.doc = d; this.draft = !!d.draft; this.build(); this.film(); this.deckAll(); this.show(0, false); this.tools(); this.pump();
+    this.doc = d; this.draft = !!d.draft; this.build(); this.film(); this.deckAll(); this.show(this.k0, false); this.tools(); this.pump();
   }
   async close() {
     this.dead = true; clearTimeout(this.sv); for (const v of this.views.values()) URL.revokeObjectURL(v.url); if (this.src) URL.revokeObjectURL(this.src.url);
@@ -69,6 +71,17 @@ export class Review {
         } catch (e) { console.error(e); this.unread.add(s.id); if (s === this.shot) toast(explain(e)); } finally { if (l) l.el.classList.remove('work'); }
       }
     } finally { this.pumping = false; }
+    this.study();
+  }
+  /** Reconnaît le texte des pages sans gêner la relecture, la page visible d'abord. Une page couchée ou à l'envers se redresse. */
+  async study() {
+    if (this.studying || this.dead) return; this.studying = true; const seen = new Set();
+    try {
+      while (!this.dead && !this.away && !this.pumping) {
+        const s = [this.shot, ...this.doc.shots].find((x) => x && !x.plain && !seen.has(sig(x)) && !this.unread.has(x.id)); if (!s) break;
+        const was = s.turn; await readShot(this.doc, s); if (this.dead) break; seen.add(sig(s)); if (s.turn !== was) { this.touch(); this.pump(); }
+      }
+    } finally { this.studying = false; }
   }
 
   // --- retouches
@@ -78,7 +91,7 @@ export class Review {
   flush() { clearTimeout(this.sv); if (this.gone) return this.saving; const d = structuredClone(this.doc); this.saving = (this.saving || Promise.resolve()).then(() => store.put(d)).catch((e) => { console.error(e); toast(explain(e), { ms: 7000 }); }); return this.saving; }
   restyle(v) { const s = this.shot; s.filter = v; if (this.draft) this.doc.filter = v; this.touch(); this.marks(); this.pump(); }
   styleAll() { const v = this.shot.filter; for (const s of this.doc.shots) s.filter = v; this.touch(); this.marks(); this.pump(); }
-  turn() { const s = this.shot; s.turn = (s.turn + 1) % 4; this.touch(); this.pump(); }
+  turn() { const s = this.shot; s.turn = (s.turn + 1) % 4; s.turned = true; this.touch(); this.pump(); }
   async crop() {
     const s = this.shot, bytes = await store.bytes(`${this.doc.id}/${s.id}/src`), url = URL.createObjectURL(new Blob([bytes], { type: 'image/jpeg' })); const r = await cropPage(s, url, async () => scan('find', await shotArgs(this.doc, s))); URL.revokeObjectURL(url); if (!r || this.dead) return;
     Object.assign(s, { quad: r.quad, bow: r.bow || null, found: r.found, ratio: r.ratio || await scan('ratio', { quad: r.quad, w: s.w, h: s.h, zoom: s.zoom || 1 }) }); if (s.plain && r.found) delete s.plain; this.touch(); this.pump();
@@ -90,10 +103,17 @@ export class Review {
     toast('Page supprimée', { action: 'Annuler', run: () => { if (this.dead) return; this.doc.shots.splice(i, 0, s); this.touch(); this.deckAll(); this.film(); this.show(i, false); } });
   }
   async add() {
-    await this.flush(); const n = this.doc.shots.length, r = await scanPages({ doc: this.doc }); if (this.dead || !r || !r.added) return;
+    await this.flush(); this.away = true; const n = this.doc.shots.length, r = await scanPages({ doc: this.doc }); this.away = false; if (this.dead) return; if (!r || !r.added) { this.study(); return; }
     this.changed = true; this.deckAll(); this.film(); this.show(n, false);
   }
-  tools() { const t = (l, ic, click, c = '') => btn(l, { icon: ic, class: 'tool ' + c, click: () => Promise.resolve(click()).catch((e) => { console.error(e); toast(explain(e)); }) }); this.foot.replaceChildren(t('Recadrer', 'crop', () => this.crop()), t('Pivoter', 'rotate', () => this.turn()), t('Ajouter', 'plus', () => this.add()), t('Supprimer', 'trash', () => this.drop(), 'del')); }
+  tools() { const t = (l, ic, click, c = '') => btn(l, { icon: ic, class: 'tool ' + c, click: () => Promise.resolve(click()).catch((e) => { console.error(e); toast(explain(e)); }) }); this.foot.replaceChildren(t('Recadrer', 'crop', () => this.crop()), t('Pivoter', 'rotate', () => this.turn()), t('Texte', 'letters', () => this.words()), t('Ajouter', 'plus', () => this.add()), t('Supprimer', 'trash', () => this.drop(), 'del')); }
+
+  /** Texte reconnu, à lire, copier ou partager. */
+  words() {
+    const d = this.doc; return textSheet(d.name, d.shots.length, async (put, say, stopped) => {
+      const texts = []; for (const [i, s] of d.shots.entries()) { if (stopped()) return; const was = s.turn; if (!(await knownText(d, s))) say(steps(i, d.shots.length)); texts.push(await readShot(d, s)); if (s.turn !== was) { this.touch(); this.pump(); } } say(''); await fromReadings(d, texts, put);
+    }, this.k);
+  }
 
   // --- enregistrement
   async rename() { const v = await askText('Renommer', { label: 'Nom du document', value: this.doc.name }); if (v && v.trim()) this.setName(v); }
@@ -110,7 +130,7 @@ export class Review {
       inp.addEventListener('keydown', (e) => { if (e.key === 'Enter') inp.blur(); });
       go.addEventListener('click', async () => {
         if (this.busy) return; this.busy = true; go.disabled = true; const step = (i, m) => { go.firstChild.textContent = m > 1 ? `Page ${i + 1} sur ${m}…` : 'Enregistrement…'; }; step(0, n);
-        try { const id = await this.store(cleanName(inp.value), kind, folder, step); pref.set('scan-format', kind); close(true); this.home(folder); toast(kind === 'pdf' ? 'Scan enregistré en PDF.' : n > 1 ? 'Scan enregistré en images JPEG.' : 'Scan enregistré en JPEG.', { action: 'Ouvrir', run: () => this.openDoc(id, kind), ms: 7000 }); } catch (e) { console.error(e); toast(explain(e), { ms: 7000 }); go.disabled = false; go.firstChild.textContent = 'Enregistrer'; } finally { this.busy = false; }
+        try { const id = await this.store(cleanName(inp.value), kind, folder, step); pref.set('scan-format', kind); close(true); this.home(folder); toast(kind === 'pdf' ? 'Scan enregistré en PDF.' : n > 1 ? 'Scan enregistré en images JPEG.' : 'Scan enregistré en JPEG.', canCopy() ? { action: 'Copier dans Fichiers', run: async () => copyOut([await store.info(id)]), ms: 9000 } : { action: 'Ouvrir', run: () => this.openDoc(id, kind) }); } catch (e) { console.error(e); toast(explain(e), { ms: 7000 }); go.disabled = false; go.firstChild.textContent = 'Enregistrer'; } finally { this.busy = false; }
       });
       return [h('label', { class: 'field' }, h('span', {}, 'Nom'), inp), h('div', { class: 'field' }, h('span', {}, 'Format'), segment('Format', [['pdf', 'PDF'], ['jpeg', 'JPEG']], kind, (v) => { kind = v; tell(); }), say), h('div', { class: 'field' }, h('span', {}, 'Dossier'), pick), go];
     }, { cancel: 'Annuler' });
@@ -122,10 +142,10 @@ export class Review {
       const b = await imagesToPdf(d, name, step), doc = { id: store.newId(), name, size: b.length, pages: d.shots.length, created: now, modified: now, thumb: d.shots[0].thumb }; if (folder) doc.folder = folder;
       await store.save(doc, b); this.gone = true; await store.remove(d.id); return doc.id;
     }
-    const c = structuredClone(d); delete c.draft; delete c.filter; Object.assign(c, { created: now, modified: now }); await settle(c, step); this.gone = true; return c.id;
+    const c = structuredClone(d); delete c.draft; delete c.filter; Object.assign(c, { created: now, modified: now }); await settle(c, step, { text: true }); this.gone = true; return c.id;
   }
   async share() {
     await this.flush(); const d = this.doc;
-    await shareSheet(d.name, { jpeg: async (step) => { const l = await settle(d, step); this.changed = false; return l; }, pdf: (step) => imagesToPdf(d, d.name, step) }, { first: 'jpeg', pages: d.shots.length, onName: (n) => { if (n !== d.name) this.setName(n); } });
+    await shareSheet(d.name, { jpeg: async (step) => { const l = await settle(d, step); this.changed = false; return l; }, pdf: (step) => imagesToPdf(d, d.name, step) }, { first: 'jpeg', pages: d.shots.length, text: () => this.words(), onName: (n) => { if (n !== d.name) this.setName(n); } });
   }
 }
