@@ -7,13 +7,13 @@ import path from 'node:path';
 
 const root = path.join(path.dirname(fileURLToPath(import.meta.url)), '..'), at = (...p) => path.join(root, ...p);
 await build({
-  entryPoints: { app: at('src/ui/app.js'), worker: at('src/worker.js') }, outdir: root, bundle: true, format: 'esm', minify: true, target: ['safari17', 'chrome120'],
+  entryPoints: { app: at('src/ui/app.js'), worker: at('src/worker.js'), scan: at('src/scan/worker.js') }, outdir: root, bundle: true, format: 'esm', minify: true, target: ['safari17', 'chrome120'],
   charset: 'utf8', legalComments: 'none', platform: 'browser', conditions: ['browser'], logLevel: 'warning', define: { 'process.env.NODE_ENV': '"production"' },
 });
 for (const f of ['index.html', 'app.css', 'manifest.webmanifest', 'licences.html', 'exemple.pdf']) if (existsSync(at('src/static', f))) cpSync(at('src/static', f), at(f));
 cpSync(at('node_modules/@embedpdf/pdfium/dist/pdfium.wasm'), at('pdfium.wasm'));
 
-const files = ['index.html', 'app.css', 'app.js', 'worker.js', 'pdfium.wasm', 'manifest.webmanifest', ...['exemple.pdf', 'licences.html'].filter((f) => existsSync(at(f))),
+const files = ['index.html', 'app.css', 'app.js', 'worker.js', 'scan.js', 'pdfium.wasm', 'manifest.webmanifest', ...['exemple.pdf', 'licences.html'].filter((f) => existsSync(at(f))),
   ...readdirSync(at('fonts')).filter((f) => f.endsWith('.ttf')).map((f) => 'fonts/' + f), ...readdirSync(at('icons')).filter((f) => f.endsWith('.png')).map((f) => 'icons/' + f)];
 const list = files.map((f) => [f, createHash('sha256').update(readFileSync(at(f))).digest('hex').slice(0, 12)]);
 const version = createHash('sha256').update(JSON.stringify(list)).digest('hex').slice(0, 10);

@@ -1,7 +1,7 @@
 {
   "name": "Modif PDF",
   "short_name": "Modif PDF",
-  "description": "Modifier le texte et les images d’un PDF, fusionner des PDF, même hors ligne.",
+  "description": "Scanner des documents, modifier le texte et les images d’un PDF, fusionner et ranger, même hors ligne.",
   "lang": "fr",
   "start_url": "./",
   "scope": "./",

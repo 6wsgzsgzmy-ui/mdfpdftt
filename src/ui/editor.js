@@ -4,6 +4,7 @@ import { call } from './engine.js';
 import { Viewer } from './viewer.js';
 import { FAMILIES } from '../engine/data/faces.js';
 import { cleanName, explain, readImage, shareSheet, thumbUrl, withPassword } from './files.js';
+import { drawn } from './library.js';
 import { pagesSheet } from './pages.js';
 import * as store from './store.js';
 
@@ -509,7 +510,7 @@ export class Editor {
   async share() {
     if (this.typer) this.endTyper(true);
     await this.queue; this.select(null);
-    await shareSheet(this.info.name, async () => { await this.flush(); return new Uint8Array(await store.bytes(this.id)); }, (n) => this.setName(n), () => (this.info.plain ? 'L\u2019original était protégé par un mot de passe. Ce PDF modifié ne l\u2019est plus.' : ''));
+    await shareSheet(this.info.name, { pdf: async () => { await this.flush(); return new Uint8Array(await store.bytes(this.id)); }, jpeg: (step) => drawn(this.pages, step) }, { pages: this.pages.length, onName: (n) => this.setName(n), note: () => (this.info.plain ? 'L\u2019original était protégé par un mot de passe. Ce PDF modifié ne l\u2019est plus.' : '') });
   }
 
   // --- enregistrement automatique
@@ -521,7 +522,7 @@ export class Editor {
     this.saving = (this.saving || Promise.resolve()).then(async () => {
       try {
         const bytes = await call('save'); const p = this.pages[0];
-        const th = p ? await call('render', { key: p.id, scale: 240 / p.w }).catch(() => null) : null;
+        const th = p ? await call('render', { key: p.id, scale: 360 / p.w }).catch(() => null) : null;
         Object.assign(this.info, { plain: this.info.plain || this.plain, size: bytes.length, pages: this.pages.length, modified: Date.now(), thumb: th ? thumbUrl(th) : this.info.thumb });
         await store.save(this.info, bytes); this.password = '';
       } catch (e) { console.error(e); this.dirty = true; toast(e && e.name === 'QuotaExceededError' ? 'Plus de place sur l\u2019appareil : exportez ce PDF, puis supprimez des documents.' : 'Enregistrement impossible pour le moment. Exportez le PDF pour ne rien perdre.', { ms: 8000 }); }
