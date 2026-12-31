@@ -1,6 +1,6 @@
 {
   "name": "mdfpdftt",
-  "version": "3.0.0",
+  "version": "3.0.1",
   "private": true,
   "type": "module",
   "description": "Modif PDF : scanner des documents, reconnaître leur texte, modifier des PDF, les fusionner et les ranger, sur iPhone, hors ligne.",

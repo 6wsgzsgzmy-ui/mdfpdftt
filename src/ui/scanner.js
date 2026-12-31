@@ -1,5 +1,5 @@
 // Scanner : cadrage en direct, prise de vue automatique, pages mises de côté au fur et à mesure.
-import { btn, h, icon, pickFiles, plural, toast } from './dom.js';
+import { btn, h, icon, pickFiles, pickInput, plural, toast } from './dom.js';
 import { Camera } from './camera.js';
 import { scan, watch } from './engine.js';
 import { explain } from './files.js';
@@ -127,7 +127,7 @@ class Scanner {
   }
   async library(native = false) {
     this.held = true; // l'appareil photo peut se figer derrière la fenêtre d'iOS
-    const f = native ? await new Promise((ok) => { const i = h('input', { type: 'file', accept: 'image/*', capture: 'environment', style: { position: 'fixed', left: '-99px', opacity: '0' } }); i.addEventListener('change', () => { ok(Array.from(i.files)); i.remove(); }); i.addEventListener('cancel', () => { ok([]); i.remove(); }); this.el.append(i); i.click(); }) : await pickFiles('image/*', true);
+    const f = native ? (await pickInput({ accept: 'image/*', capture: 'environment' })) || [] : await pickFiles('image/*', true);
     this.cam.last = performance.now(); this.held = false; for (const x of f) this.add({ blob: x });
     if (f.length) this.tell(f.length > 1 ? `Traitement de ${f.length} photos…` : 'Traitement de la photo…');
   }

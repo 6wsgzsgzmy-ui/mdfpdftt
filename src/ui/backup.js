@@ -1,7 +1,7 @@
 // Copie des documents dans l'app Fichiers, dans un dossier à eux.
 // iOS ne laisse aucune app web écrire seule dans Fichiers : l'enregistrement passe par la feuille de partage, d'un geste.
 // L'app retient ce qui a été copié, signale ce qui manque, et sait relire le dossier pour vérifier ou tout récupérer.
-import { fmtSize, h, hideToast, icon, plural, sheet, toast } from './dom.js';
+import { fmtSize, h, hideToast, icon, pickInput, plural, sheet, toast } from './dom.js';
 import { cleanName, explain, importFile, isPdf, isPicture } from './files.js';
 import { importImages, isImages, settle } from './library.js';
 import { stampOf } from './reading.js';
@@ -65,10 +65,7 @@ export function folderSheet(docs, ready = null) {
 }
 
 // --- relire le dossier
-const pickFolder = () => new Promise((resolve) => {
-  const i = h('input', { type: 'file', multiple: true, webkitdirectory: '', style: { position: 'fixed', left: '-99px', opacity: '0' } });
-  i.addEventListener('change', () => { resolve(Array.from(i.files)); i.remove(); }); i.addEventListener('cancel', () => { resolve(null); i.remove(); }); document.body.append(i); i.click();
-});
+const pickFolder = () => pickInput({ multiple: true, webkitdirectory: '' });
 /** Fichiers d'un dossier -> documents : les images « Nom - page 2.jpg » se regroupent, le premier sous-dossier est retenu. */
 export function groupFiles(files) {
   const out = new Map();

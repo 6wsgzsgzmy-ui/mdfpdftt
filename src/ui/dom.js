@@ -96,9 +96,17 @@ export function paint(canvas, im) {
   canvas.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(im.data), im.w, im.h), 0, 0);
 }
 
-export const pickFiles = (accept, multiple = false) => new Promise((resolve) => {
-  const i = h('input', { type: 'file', accept, multiple, style: { position: 'fixed', left: '-99px', opacity: '0' } });
-  i.addEventListener('change', () => { resolve(Array.from(i.files)); i.remove(); });
-  i.addEventListener('cancel', () => { resolve([]); i.remove(); });
-  (Array.from(document.querySelectorAll('dialog[open]')).pop() || document.body).append(i); i.click();
+// --- choix de fichiers
+/** Place du dernier bouton touché. iOS ouvre son menu (Photothèque, Prendre une photo, Choisir) contre le champ de fichier : ce champ, invisible, est donc posé sur le bouton. */
+let spot = null;
+if (typeof document !== 'undefined') document.addEventListener('click', (e) => { const b = e.target.closest && e.target.closest('button, a, label'); if (b) { const r = b.getBoundingClientRect(); spot = { left: r.left, top: r.top, width: r.width, height: r.height, at: performance.now() }; } }, true);
+/** Ouvre le choix de fichiers d'iOS. `attrs` : attributs du champ (accept, multiple, capture…). Renvoie les fichiers, ou null si on renonce. */
+export const pickInput = (attrs) => new Promise((resolve) => {
+  const at = spot && spot.width && performance.now() - spot.at < 4000 ? spot : { left: innerWidth / 2 - 22, top: innerHeight - 90, width: 44, height: 44 }, px = (v) => v + 'px';
+  const i = h('input', { type: 'file', ...attrs, tabindex: '-1', 'aria-hidden': 'true', style: { position: 'fixed', left: px(at.left), top: px(at.top), width: px(at.width), height: px(at.height), 'min-width': '0', 'min-height': '0', 'max-width': 'none', margin: '0', padding: '0', border: '0', 'box-sizing': 'border-box', opacity: '0', 'pointer-events': 'none' } });
+  i.addEventListener('change', () => { resolve(Array.from(i.files)); i.remove(); }); i.addEventListener('cancel', () => { resolve(null); i.remove(); });
+  (Array.from(document.querySelectorAll('dialog[open]')).pop() || document.body).append(i);
+  const r = i.getBoundingClientRect(); if (Math.abs(r.left - at.left) + Math.abs(r.top - at.top) > 1) { i.style.left = px(2 * at.left - r.left); i.style.top = px(2 * at.top - r.top); } // dans une feuille, la place se compte parfois depuis la feuille
+  i.click();
 });
+export const pickFiles = async (accept, multiple = false) => (await pickInput({ accept, multiple })) || [];
